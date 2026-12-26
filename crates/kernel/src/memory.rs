@@ -25,16 +25,23 @@ pub struct BootFrameAllocator {
     region_count: usize,
     current: usize,
     next: u64,
+    /// All usable RAM in the UEFI map, before the 16 MiB clamp.
+    total_usable: u64,
+    /// Usable RAM at/above the clamp: the allocator's pool.
+    allocator_total: u64,
 }
 
 impl BootFrameAllocator {
     pub fn new(memory_regions: &[MemoryRegion]) -> Self {
         let mut regions = [(0u64, 0u64); 32];
         let mut count = 0;
+        let mut total_usable = 0u64;
+        let mut allocator_total = 0u64;
         for region in memory_regions {
             if region.kind != MemoryRegionKind::Usable {
                 continue;
             }
+            total_usable += region.end.saturating_sub(region.start);
             // Clamp to >= 16 MiB.
             let start = region.start.max(MIN_FRAME_ADDR);
             let end = region.end;
@@ -44,6 +51,7 @@ impl BootFrameAllocator {
             if count < 32 {
                 regions[count] = (start, end);
                 count += 1;
+                allocator_total += end - start;
             }
         }
         let next = if count > 0 { regions[0].0 } else { 0 };
@@ -52,7 +60,38 @@ impl BootFrameAllocator {
             region_count: count,
             current: 0,
             next,
+            total_usable,
+            allocator_total,
         }
+    }
+
+    /// All usable RAM the UEFI map reported, in bytes.
+    pub fn total_usable(&self) -> u64 {
+        self.total_usable
+    }
+
+    /// Usable RAM in the allocator's pool (>= 16 MiB), in bytes.
+    pub fn allocator_total(&self) -> u64 {
+        self.allocator_total
+    }
+
+    /// Estimate of pool bytes not yet handed out. Bump allocation:
+    /// everything below the cursor (and in skipped regions) counts
+    /// as used, and frames are never reclaimed, so this only
+    /// decreases until reboot. Page-table frames the mapper takes
+    /// from this same allocator are included automatically.
+    pub fn free_estimate(&self) -> u64 {
+        let mut free = 0u64;
+        for i in self.current..self.region_count {
+            let (start, end) = self.regions[i];
+            let from = if i == self.current {
+                self.next.div_ceil(4096) * 4096
+            } else {
+                start.div_ceil(4096) * 4096
+            };
+            free += end.saturating_sub(from);
+        }
+        free
     }
 
     /// Allocate `count` physically contiguous frames. Returns the
@@ -111,4 +150,14 @@ pub unsafe fn init_heap(
     let virt = phys_mem_offset + phys.as_u64();
     ALLOCATOR.lock().init(virt as *mut u8, size_bytes);
     virt
+}
+
+/// Kernel heap size in bytes (0 before `init_heap`).
+pub fn heap_size() -> u64 {
+    ALLOCATOR.lock().size() as u64
+}
+
+/// Kernel heap bytes currently free.
+pub fn heap_free() -> u64 {
+    ALLOCATOR.lock().free() as u64
 }

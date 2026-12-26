@@ -3,8 +3,10 @@
 //! Boot: the `bootloader` crate (UEFI) loads this kernel in long mode
 //! with paging and a framebuffer set up. `kernel_main` then:
 //! * sets up the frame allocator and heap,
-//! * fills the BDOS drive table (A: primary ATA disk or embedded
-//!   RAM disk, B: second ATA/partition or RAM disk),
+//! * initialises USB (xHCI: HID keyboard + mass storage) and
+//!   internal storage (AHCI + NVMe),
+//! * fills the BDOS drive table (A:-Z:; ATA, internal, and USB
+//!   storage in priority order, RAM-disk fallbacks for A:/B:),
 //! * creates the BDOS (global, behind a spin Mutex) and the dual
 //!   console (framebuffer + serial out, keyboard + serial in),
 //! * runs the CCP command loop.
@@ -21,12 +23,17 @@ extern crate alloc;
 
 mod console;
 mod disk;
+mod install;
+mod mmio;
+mod storage;
+mod usb;
 mod memory;
 mod program;
 mod system;
 
 use alloc::boxed::Box;
-use bdos::{Bdos, BdosAction, Console};
+use bdos::{Bdos, BdosAction, Console, MemoryInfo};
+use core::sync::atomic::{AtomicU64, Ordering};
 use bios::{FramebufferConsole, PixelFormat as BiosPixelFormat, Serial};
 use bootloader_api::info::{MemoryRegionKind, PixelFormat as BootPixelFormat};
 use bootloader_api::config::{BootloaderConfig, Mapping};
@@ -67,6 +74,34 @@ where
     f(bdos)
 }
 
+/// Machine memory figures for BDOS function 100, published from
+/// the frame allocator (which the CCP's System owns mutably, so
+/// the BDOS entry cannot reach it directly). Refreshed at boot
+/// and after anything that allocates frames (program runs, USB
+/// rescans); heap figures are read live at dispatch time.
+static MEM_TOTAL_USABLE: AtomicU64 = AtomicU64::new(0);
+static MEM_ALLOCATOR_RAM: AtomicU64 = AtomicU64::new(0);
+static MEM_FREE_ESTIMATE: AtomicU64 = AtomicU64::new(0);
+
+/// Publish the frame allocator's current figures for function 100.
+pub fn publish_memory_stats(frame_allocator: &BootFrameAllocator) {
+    MEM_TOTAL_USABLE.store(frame_allocator.total_usable(), Ordering::Relaxed);
+    MEM_ALLOCATOR_RAM.store(frame_allocator.allocator_total(), Ordering::Relaxed);
+    MEM_FREE_ESTIMATE.store(frame_allocator.free_estimate(), Ordering::Relaxed);
+}
+
+/// Assemble the MemoryInfo block function 100 serves right now.
+fn current_memory_info() -> MemoryInfo {
+    let mut info = MemoryInfo::program_layout();
+    info.total_usable_ram = MEM_TOTAL_USABLE.load(Ordering::Relaxed);
+    info.allocator_ram = MEM_ALLOCATOR_RAM.load(Ordering::Relaxed);
+    info.free_ram_estimate = MEM_FREE_ESTIMATE.load(Ordering::Relaxed);
+    info.kernel_heap_size = memory::heap_size();
+    info.kernel_heap_free = memory::heap_free();
+    info.flags = bdos::MEMINFO_FLAG_HEAP_FREE_VALID | bdos::MEMINFO_FLAG_FREE_RAM_VALID;
+    info
+}
+
 /// Address of the BDOS entry function (passed to programs in RBX).
 pub fn bdos_entry_addr() -> u64 {
     bdos_entry as *const () as u64
@@ -79,7 +114,14 @@ pub fn bdos_entry_addr() -> u64 {
 /// their CP/M 2.2 meaning.
 /// Function 0 (warm boot) returns to the kernel via `exit_stub`.
 pub extern "C" fn bdos_entry(func: u64, arg1: u64, _arg2: u64) -> u64 {
-    let result = bdos_lock(|bdos| bdos.dispatch(func as u8, arg1));
+    let result = bdos_lock(|bdos| {
+        if func == bdos::FUNC_GET_MEMORY_INFO as u64 {
+            // Refresh the live figures (heap free especially)
+            // before serving the block.
+            bdos.set_memory_info(current_memory_info());
+        }
+        bdos.dispatch(func as u8, arg1)
+    });
     if result.action == BdosAction::WarmBoot {
         unsafe {
             core::arch::asm!("jmp {}", sym program::exit_stub, options(noreturn));
@@ -151,9 +193,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let _ = &mut fb_console;
     let mut console = DualConsole::new(fb_console);
     console.write_str(&alloc::format!(
-        "CP/M 64 v{} -- native 64-bit CP/M\r\nBooting...\r\n",
+        "CPM64 v{} -- native 64-bit CP/M\r\nIn tribute to Gary Kildall (1942-1994), creator of CP/M.\r\nBooting...\r\n",
         bdos::OS_VERSION
     ));
+    console.write_str(&console.ps2_diag());
+    console.write_str("\r\n");
 
     // ---- Page-table mapper (for program loading) ----
     let mut mapper = unsafe {
@@ -161,29 +205,65 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         OffsetPageTable::new(l4, VirtAddr::new(phys_mem_offset))
     };
 
-    // ---- Drives: fill the BDOS drive table (A: primary ATA disk
-    //      or embedded RAM, B: second ATA/partition or RAM) ----
-    let boot_drives = disk::select_drives();
-    console.write_str(boot_drives[0].source.message());
-    console.write_str("\r\n");
-    for (i, bd) in boot_drives.iter().enumerate().skip(1) {
-        console.write_str(&alloc::format!(
-            "Drive {}: {} ({}){}\r\n",
-            (b'A' + i as u8) as char,
-            bd.source.label(),
-            bd.source.kind().label(),
-            if bd.source.kind() == bdos::DriveKind::Ram {
-                ", changes lost on reboot"
-            } else {
-                ""
-            }
-        ));
+    // ---- One PCI scan for all controllers we drive ----
+    let controllers = bios::pci::scan_controllers();
+
+    // ---- USB: xHCI keyboard + mass storage (laptop path) ----
+    let (usb_log, usb_storage) = usb::init(
+        &mut mapper,
+        &mut frame_allocator,
+        phys_mem_offset,
+        controllers.xhci,
+    );
+    for line in &usb_log {
+        console.write_str(line);
+        console.write_str("\r\n");
     }
+    if usb::has_keyboard() {
+        console.write_str("USB keyboard ready\r\n");
+    }
+
+    // ---- Internal storage: AHCI + NVMe ----
+    let (storage_log, internal_disks) = storage::init(
+        &mut mapper,
+        &mut frame_allocator,
+        phys_mem_offset,
+        controllers.ahci,
+        controllers.nvme,
+    );
+    for line in &storage_log {
+        console.write_str(line);
+        console.write_str("\r\n");
+    }
+
+    // ---- Drives: fill the BDOS drive table (A:-Z:) ----
+    let boot_drives = disk::select_drives(&usb_storage, &internal_disks);
     let mut drives = bdos::empty_drive_table();
-    for (i, bd) in boot_drives.into_iter().enumerate() {
+    for (letter, bd) in boot_drives {
+        if letter == 0 {
+            console.write_str(&bd.source.message());
+            console.write_str("\r\n");
+        } else {
+            console.write_str(&alloc::format!(
+                "Drive {}: {} ({}){}\r\n",
+                (b'A' + letter) as char,
+                bd.label,
+                bd.source.kind().label(),
+                if bd.source.kind() == bdos::DriveKind::Ram {
+                    ", changes lost on reboot"
+                } else {
+                    ""
+                }
+            ));
+        }
         let disk: &'static mut (dyn Disk + Send) = Box::leak(bd.disk);
         let fs = CpmFs::new(disk);
-        drives[i] = Some(bdos::Drive::new(fs, bd.source.kind(), bd.source.label()));
+        // Labels are built at runtime (USB slot numbers); leak them
+        // for the drive table's &'static str.
+        install::register_letter(letter, bd.raw);
+        let label: &'static str = Box::leak(bd.label.into_boxed_str());
+        drives[letter as usize] =
+            Some(bdos::Drive::new(fs, bd.source.kind(), label));
     }
     let _ = MemoryRegionKind::Usable; // (kept for clarity; regions used above)
 
@@ -192,6 +272,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let console_static: &'static mut (dyn Console + Send) = Box::leak(console_box);
     let bdos = Bdos::with_drives(drives, console_static, 0);
     *BDOS.lock() = Some(bdos);
+    publish_memory_stats(&frame_allocator);
+    bdos_lock(|bdos| bdos.set_memory_info(current_memory_info()));
     bdos_lock(|bdos| {
         assert!(
             bdos.get_login_vector() & 1 == 1,
@@ -201,7 +283,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     // ---- Banner (via the BDOS) ----
     let banner = alloc::format!(
-        "\r\nCP/M 64 v{} -- native 64-bit CP/M\r\n(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, HELLO to run the demo.\r\n",
+        "\r\nCPM64 v{} -- native 64-bit CP/M\r\nIn tribute to Gary Kildall (1942-1994), creator of CP/M.\r\n(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, USB to rescan USB, INSTALL to install on an internal disk, HELLO to run the demo.\r\n",
         bdos::OS_VERSION
     );
     bdos_lock(|bdos| {

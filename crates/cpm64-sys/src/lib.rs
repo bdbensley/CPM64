@@ -29,7 +29,7 @@
 
 use core::arch::asm;
 
-/// The CP/M64-native OS version this library targets (e.g. "0.2.0").
+/// The CP/M64-native OS version this library targets (e.g. "0.3.4").
 /// BDOS function 12 reports the CP/M compatibility level (0x0022);
 /// this constant is the native OS release version.
 pub const CPM64_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -194,6 +194,94 @@ pub fn write_protect_current_disk() {
 /// directories.
 pub fn reset_drives(mask: u32) {
     bdos(37, mask as u64, 0);
+}
+
+/// BDOS function number of the CPM64 memory-information extension.
+pub const FUNC_GET_MEMORY_INFO: u64 = 100;
+/// Layout version of [`MemoryInfo`] this library understands.
+pub const MEMORY_INFO_VERSION: u32 = 1;
+/// Size in bytes of the version-1 memory-info parameter block.
+pub const MEMORY_INFO_SIZE: u32 = 128;
+/// `MemoryInfo.flags` bit: `kernel_heap_free` is a live figure.
+pub const MEMINFO_FLAG_HEAP_FREE_VALID: u64 = 1 << 0;
+/// `MemoryInfo.flags` bit: `free_ram_estimate` is a live figure.
+pub const MEMINFO_FLAG_FREE_RAM_VALID: u64 = 1 << 1;
+
+/// Memory information from BDOS function 100 (CPM64 extension).
+/// See [`get_memory_info`]. All sizes are in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryInfo {
+    /// Layout version the OS wrote (1).
+    pub version: u32,
+    /// All usable RAM the UEFI memory map reported.
+    pub total_usable_ram: u64,
+    /// Usable RAM in the kernel frame allocator's pool (>= 16 MiB).
+    pub allocator_ram: u64,
+    /// Estimate of pool RAM not yet handed out (only decreases
+    /// until reboot; frames are not reclaimed).
+    pub free_ram_estimate: u64,
+    /// Kernel heap size.
+    pub kernel_heap_size: u64,
+    /// Kernel heap bytes currently free.
+    pub kernel_heap_free: u64,
+    /// Base of the program address space (zero page, 0x400000).
+    pub program_base: u64,
+    /// Program entry / load address (0x400100).
+    pub program_entry: u64,
+    /// Largest flat-binary image the loader accepts.
+    pub program_max_image_size: u64,
+    /// Bytes mapped for the program region (zero page + image).
+    pub program_region_size: u64,
+    /// Base of the program stack.
+    pub stack_base: u64,
+    /// Program stack size.
+    pub stack_size: u64,
+    /// Initial stack pointer (top of the program stack).
+    pub stack_top: u64,
+    /// Hardware page size.
+    pub page_size: u64,
+    /// Default DMA address for a program.
+    pub default_dma: u64,
+    /// Validity flags (`MEMINFO_FLAG_*`).
+    pub flags: u64,
+}
+
+/// Get memory information (BDOS function 100, CPM64 extension):
+/// total/allocator/free RAM, kernel heap size/free, and the
+/// program layout (base, entry, max image size, stack). Returns
+/// None on an OS without the extension or if the call fails.
+pub fn get_memory_info() -> Option<MemoryInfo> {
+    // Parameter block: u32 capacity in, layout out (see the bdos
+    // crate's MemoryInfo for the fixed offsets).
+    let mut block = [0u8; MEMORY_INFO_SIZE as usize];
+    block[0..4].copy_from_slice(&MEMORY_INFO_SIZE.to_le_bytes());
+    let result = bdos(FUNC_GET_MEMORY_INFO, block.as_mut_ptr() as u64, 0);
+    if result_a(result) != 0 {
+        return None;
+    }
+    let u32_at = |off: usize| u32::from_le_bytes(block[off..off + 4].try_into().unwrap());
+    let u64_at = |off: usize| u64::from_le_bytes(block[off..off + 8].try_into().unwrap());
+    if u32_at(0) < MEMORY_INFO_SIZE {
+        return None;
+    }
+    Some(MemoryInfo {
+        version: u32_at(4),
+        total_usable_ram: u64_at(8),
+        allocator_ram: u64_at(16),
+        free_ram_estimate: u64_at(24),
+        kernel_heap_size: u64_at(32),
+        kernel_heap_free: u64_at(40),
+        program_base: u64_at(48),
+        program_entry: u64_at(56),
+        program_max_image_size: u64_at(64),
+        program_region_size: u64_at(72),
+        stack_base: u64_at(80),
+        stack_size: u64_at(88),
+        stack_top: u64_at(96),
+        page_size: u64_at(104),
+        default_dma: u64_at(112),
+        flags: u64_at(120),
+    })
 }
 
 /// A 36-byte CP/M File Control Block.

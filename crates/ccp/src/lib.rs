@@ -4,8 +4,12 @@
 //! trait (implemented by the kernel on top of the BDOS), so it can be
 //! host-tested with a fake system.
 //!
-//! Built-ins: DIR, ERA, REN, TYPE, SAVE, USER, DRIVES, drive
-//! switching (`B:`), and BYE (v1 extension: clean shutdown).
+//! Built-ins: DIR, ERA, REN, TYPE, SAVE, USER, DRIVES,
+//! FORMAT (`FORMAT d:`, asks for confirmation before erasing),
+//! USB (rescan/report USB devices), INSTALL (list raw disks /
+//! install onto an internal disk, typed ERASE confirmation),
+//! drive switching (`B:`), and
+//! BYE (v1 extension: clean shutdown).
 //! Anything else is run as a native program: the name as given,
 //! then `<name>.BIN`. Drive letters run A:-Z:; switching to a
 //! drive that is not installed reports `No drive X:` and leaves
@@ -22,6 +26,7 @@
 extern crate alloc;
 
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
 /// Error running a program.
@@ -73,6 +78,39 @@ pub trait System {
     /// SAVE: write `pages` * 256 bytes starting at the program load
     /// address into `name` on `drive`.
     fn save_memory(&mut self, pages: u8, drive: Option<u8>, name: &str) -> Result<(), ()>;
+    /// FORMAT: erase `drive` (0 = A, ..., 25 = Z) and write a fresh
+    /// empty filesystem. The CCP warns the user and asks for
+    /// confirmation before calling this. On error, return a one-line
+    /// message WITHOUT a trailing CRLF; the CCP prints it followed
+    /// by CRLF. The default implementation reports FORMAT as
+    /// unsupported, so existing implementors compile unchanged.
+    fn format_drive(&mut self, _drive: u8) -> Result<(), String> {
+        Err("FORMAT not supported".to_string())
+    }
+    /// USB: rescan/report USB devices. Return one string per line
+    /// to print, WITHOUT trailing CRLF (the CCP appends CRLF to
+    /// each line); an empty vec prints nothing. The default
+    /// implementation reports no USB support, so existing
+    /// implementors compile unchanged.
+    fn usb_command(&mut self) -> Vec<String> {
+        vec!["No USB support".to_string()]
+    }
+    /// INSTALL with no argument: lines listing the install source
+    /// and the numbered raw disks (no trailing CRLF per line).
+    fn install_list(&mut self) -> Vec<String> {
+        vec!["INSTALL not supported".to_string()]
+    }
+    /// Validate install target `n` (1-based, as listed). Ok is the
+    /// target description to show in the ERASE warning; Err is a
+    /// one-line message (no CRLF) explaining the refusal.
+    fn install_target(&mut self, _n: u32) -> Result<String, String> {
+        Err("INSTALL not supported".to_string())
+    }
+    /// Execute the install onto disk `n` (already confirmed).
+    /// Returns report lines (no trailing CRLF per line).
+    fn install_execute(&mut self, _n: u32) -> Vec<String> {
+        vec!["INSTALL not supported".to_string()]
+    }
     /// Shut the machine down (BYE).
     fn exit(&mut self);
 }
@@ -88,6 +126,17 @@ fn split_drive(s: &str) -> (Option<u8>, &str) {
         }
     }
     (None, s)
+}
+
+/// Parse the FORMAT argument: "C:" or "C" (case-insensitive, the
+/// whole tail and nothing else). Returns the 0-based drive number
+/// (0 = A), or None if the argument is missing or invalid.
+fn parse_format_drive(tail: &str) -> Option<u8> {
+    let letter = match tail.trim().as_bytes() {
+        [c] | [c, b':'] if c.is_ascii_alphabetic() => *c,
+        _ => return None,
+    };
+    Some(letter.to_ascii_uppercase() - b'A')
 }
 
 /// Expand a `*` wildcard pattern into a `?` pattern for the BDOS.
@@ -292,6 +341,86 @@ impl<S: System> Ccp<S> {
                     self.sys.print_str("No drives installed\r\n");
                 }
             }
+            "FORMAT" => match parse_format_drive(tail) {
+                None => self.sys.print_str("Usage: FORMAT d:\r\n"),
+                Some(drive) => {
+                    let letter = (b'A' + drive) as char;
+                    self.sys.print_str(&alloc::format!(
+                        "FORMAT {}: will erase ALL files on drive {}:\r\n",
+                        letter, letter
+                    ));
+                    self.sys.print_str("Are you sure? (Y/N) ");
+                    let mut buf = [0u8; 128];
+                    let len = self.sys.read_line(&mut buf);
+                    let answer = String::from_utf8_lossy(&buf[..len]);
+                    // Only an exact single "Y" (any case) proceeds.
+                    if answer.trim().eq_ignore_ascii_case("y") {
+                        match self.sys.format_drive(drive) {
+                            Ok(()) => self.sys.print_str(&alloc::format!(
+                                "Drive {}: formatted\r\n",
+                                letter
+                            )),
+                            Err(msg) => {
+                                self.sys.print_str(&msg);
+                                self.sys.print_str("\r\n");
+                            }
+                        }
+                    } else {
+                        self.sys.print_str("Format cancelled\r\n");
+                    }
+                }
+            },
+            "USB" => {
+                // One returned string per line; the CCP adds the
+                // CRLF. An empty vec prints nothing.
+                for line in self.sys.usb_command() {
+                    self.sys.print_str(&line);
+                    self.sys.print_str("\r\n");
+                }
+            }
+            "INSTALL" => {
+                if tail.is_empty() {
+                    for line in self.sys.install_list() {
+                        self.sys.print_str(&line);
+                        self.sys.print_str("\r\n");
+                    }
+                } else {
+                    match tail.parse::<u32>() {
+                        Ok(n) if n >= 1 => match self.sys.install_target(n) {
+                            Ok(description) => {
+                                self.sys.print_str(&alloc::format!(
+                                    "INSTALL will ERASE disk {}: {}\r\n",
+                                    n, description
+                                ));
+                                self.sys.print_str(
+                                    "ALL data on that disk will be destroyed.\r\n",
+                                );
+                                self.sys.print_str(&alloc::format!(
+                                    "Type ERASE {} to confirm: ",
+                                    n
+                                ));
+                                let mut buf = [0u8; 128];
+                                let len = self.sys.read_line(&mut buf);
+                                let answer = String::from_utf8_lossy(&buf[..len]);
+                                let expected = alloc::format!("ERASE {}", n);
+                                if answer.trim().eq_ignore_ascii_case(&expected) {
+                                    for line in self.sys.install_execute(n) {
+                                        self.sys.print_str(&line);
+                                        self.sys.print_str("\r\n");
+                                    }
+                                } else {
+                                    self.sys.print_str("Install cancelled\r\n");
+                                }
+                            }
+                            Err(msg) => {
+                                self.sys.print_str(&msg);
+                                self.sys.print_str("\r\n");
+                            }
+                        },
+                        _ => self.sys.print_str("Usage: INSTALL [n]\r\n"),
+                    }
+                }
+            }
             "USER" => match tail.parse::<u8>() {
                 Ok(n) if n <= 15 => self.sys.set_user(n),
                 _ => self.sys.print_str("Usage: USER n (0-15)\r\n"),
@@ -341,6 +470,18 @@ mod tests {
         pub exited: bool,
         /// bytes at the "program load address" (for SAVE).
         pub program_mem: Vec<u8>,
+        /// Drives passed to format_drive, in call order.
+        pub format_calls: Vec<u8>,
+        /// If set, format_drive fails with this message (no CRLF).
+        pub format_error: Option<String>,
+        /// How many times usb_command was called.
+        pub usb_calls: usize,
+        /// Lines usb_command returns (no CRLF).
+        pub usb_lines: Vec<String>,
+        /// Targets passed to install_execute, in call order.
+        pub install_calls: Vec<u32>,
+        /// If set, install_target fails with this message.
+        pub install_error: Option<String>,
     }
 
     impl FakeSystem {
@@ -358,6 +499,12 @@ mod tests {
                 ran: Vec::new(),
                 exited: false,
                 program_mem: vec![0u8; 65536],
+                format_calls: Vec::new(),
+                format_error: None,
+                usb_calls: 0,
+                usb_lines: vec!["USB: fake device".to_string()],
+                install_calls: Vec::new(),
+                install_error: None,
             }
         }
         pub fn out_str(&self) -> String {
@@ -525,6 +672,33 @@ mod tests {
             let data = self.program_mem[..n].to_vec();
             self.drives[drive as usize].insert(name.to_ascii_uppercase(), data);
             Ok(())
+        }
+        fn format_drive(&mut self, drive: u8) -> Result<(), String> {
+            self.format_calls.push(drive);
+            match &self.format_error {
+                Some(msg) => Err(msg.clone()),
+                None => Ok(()),
+            }
+        }
+        fn usb_command(&mut self) -> Vec<String> {
+            self.usb_calls += 1;
+            self.usb_lines.clone()
+        }
+        fn install_list(&mut self) -> Vec<String> {
+            vec![
+                "Install source: fake stick".to_string(),
+                "  1: fake internal disk".to_string(),
+            ]
+        }
+        fn install_target(&mut self, n: u32) -> Result<String, String> {
+            match &self.install_error {
+                Some(msg) => Err(msg.clone()),
+                None => Ok(alloc::format!("fake disk {}", n)),
+            }
+        }
+        fn install_execute(&mut self, n: u32) -> Vec<String> {
+            self.install_calls.push(n);
+            vec!["Installed.".to_string()]
         }
         fn exit(&mut self) {
             self.exited = true;
@@ -737,5 +911,126 @@ mod tests {
         let action = c.execute("   ");
         assert_eq!(action, CcpAction::Continue);
         assert!(c.sys.output.is_empty());
+    }
+
+    #[test]
+    fn format_without_drive_prints_usage() {
+        let mut c = ccp();
+        c.execute("FORMAT");
+        assert!(c.sys.out_str().contains("Usage: FORMAT d:\r\n"), "out={}", c.sys.out_str());
+        assert!(c.sys.format_calls.is_empty());
+        // An invalid drive argument gets the same usage line.
+        c.execute("FORMAT 1:");
+        assert!(c.sys.format_calls.is_empty());
+    }
+
+    #[test]
+    fn format_declined_cancels() {
+        let mut c = ccp();
+        c.sys.input_lines.push("N".to_string());
+        c.execute("FORMAT C:");
+        let out = c.sys.out_str();
+        assert!(out.contains("FORMAT C: will erase ALL files on drive C:\r\n"), "out={}", out);
+        assert!(out.contains("Are you sure? (Y/N) "), "out={}", out);
+        assert!(out.contains("Format cancelled\r\n"), "out={}", out);
+        assert!(c.sys.format_calls.is_empty());
+        // Only an exact single Y proceeds; "yes" cancels too.
+        c.sys.input_lines.push("yes".to_string());
+        c.execute("FORMAT C:");
+        assert!(c.sys.format_calls.is_empty());
+    }
+
+    #[test]
+    fn format_confirmed_formats_drive() {
+        let mut c = ccp();
+        c.sys.input_lines.push("Y".to_string());
+        c.execute("FORMAT C:");
+        assert_eq!(c.sys.format_calls, vec![2]); // C: is drive 2
+        assert!(
+            c.sys.out_str().contains("Drive C: formatted\r\n"),
+            "out={}",
+            c.sys.out_str()
+        );
+    }
+
+    #[test]
+    fn format_error_is_printed() {
+        let mut c = ccp();
+        c.sys.format_error = Some("No drive C:".to_string());
+        // Lowercase y confirms; bare letter (no colon) also parses.
+        c.sys.input_lines.push("y".to_string());
+        c.execute("FORMAT C");
+        assert_eq!(c.sys.format_calls, vec![2]);
+        let out = c.sys.out_str();
+        assert!(out.contains("No drive C:\r\n"), "out={}", out);
+        assert!(!out.contains("formatted"), "out={}", out);
+    }
+
+    #[test]
+    fn usb_command_prints_lines() {
+        let mut c = ccp();
+        c.sys.usb_lines = vec![
+            "USB: 1 device found".to_string(),
+            "  mass storage, drive C:".to_string(),
+        ];
+        c.execute("USB");
+        assert_eq!(c.sys.usb_calls, 1);
+        let out = c.sys.out_str();
+        assert!(out.contains("USB: 1 device found\r\n"), "out={}", out);
+        assert!(out.contains("  mass storage, drive C:\r\n"), "out={}", out);
+    }
+    #[test]
+    fn install_list_prints_lines() {
+        let mut c = ccp();
+        c.execute("INSTALL");
+        let out = c.sys.out_str();
+        assert!(out.contains("Install source: fake stick\r\n"), "out={}", out);
+        assert!(out.contains("1: fake internal disk\r\n"), "out={}", out);
+        assert!(c.sys.install_calls.is_empty());
+    }
+
+    #[test]
+    fn install_confirmed_executes() {
+        let mut c = ccp();
+        c.sys.input_lines.push("ERASE 1".to_string());
+        c.execute("INSTALL 1");
+        let out = c.sys.out_str();
+        assert!(out.contains("INSTALL will ERASE disk 1: fake disk 1\r\n"), "out={}", out);
+        assert!(out.contains("Type ERASE 1 to confirm: "), "out={}", out);
+        assert!(out.contains("Installed.\r\n"), "out={}", out);
+        assert_eq!(c.sys.install_calls, vec![1]);
+    }
+
+    #[test]
+    fn install_wrong_confirmation_cancels() {
+        let mut c = ccp();
+        // Right word, wrong disk number: must not proceed.
+        c.sys.input_lines.push("ERASE 2".to_string());
+        c.execute("INSTALL 1");
+        assert!(c.sys.out_str().contains("Install cancelled\r\n"));
+        assert!(c.sys.install_calls.is_empty());
+        // A bare Y is not enough either.
+        c.sys.input_lines.push("Y".to_string());
+        c.execute("INSTALL 1");
+        assert!(c.sys.install_calls.is_empty());
+    }
+
+    #[test]
+    fn install_refused_target_prints_error() {
+        let mut c = ccp();
+        c.sys.install_error = Some("INSTALL: refusing to erase the source".to_string());
+        c.execute("INSTALL 1");
+        let out = c.sys.out_str();
+        assert!(out.contains("refusing to erase the source\r\n"), "out={}", out);
+        assert!(c.sys.install_calls.is_empty());
+    }
+
+    #[test]
+    fn install_bad_argument_prints_usage() {
+        let mut c = ccp();
+        c.execute("INSTALL C:");
+        assert!(c.sys.out_str().contains("Usage: INSTALL [n]\r\n"));
+        c.execute("INSTALL 0");
+        assert!(c.sys.install_calls.is_empty());
     }
 }

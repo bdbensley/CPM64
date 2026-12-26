@@ -2,9 +2,11 @@
 //!
 //! [`KeyboardState::translate`] is pure logic — feed it scancode bytes
 //! and it returns [`KeyEvent`]s — and is fully host-testable.
-//! [`Ps2Keyboard`] is the thin hardware wrapper: it reads the status
-//! port (`0x64`, bit 0 = output buffer full) and the data port
-//! (`0x60`) via the `x86_64` crate's [`Port`].
+//! [`Ps2Keyboard`] is the thin hardware wrapper: it initialises
+//! the 8042 (enable port, translation on, scanning on — firmware
+//! often leaves all three off after UEFI ExitBootServices), then
+//! reads the status port (`0x64`, bit 0 = output buffer full) and
+//! the data port (`0x60`) via the `x86_64` crate's [`Port`].
 //!
 //! Layout is US QWERTY. Letters honour Shift XOR Caps Lock; the digit
 //! row and punctuation honour Shift. Extended (`0xE0`) codes are
@@ -191,11 +193,96 @@ fn map_char(code: u8, shift: bool, caps_lock: bool) -> Option<char> {
 }
 
 /// PS/2 keyboard hardware access (polling).
-pub struct Ps2Keyboard;
+pub struct Ps2Keyboard {
+    /// Controller config byte after init (0xFF = unreadable/absent).
+    pub config: u8,
+    /// True if the keyboard ACKed enable-scanning (0xF4).
+    pub scan_ack: bool,
+}
 
 impl Ps2Keyboard {
+    /// Initialise the 8042: enable port 1, set scancode
+    /// translation (set 2 -> set 1), clear the port-disable bit,
+    /// and tell the keyboard to start scanning. Firmware/UEFI
+    /// often leaves the internal keyboard clock disabled or
+    /// scanning off after ExitBootServices, so relying on
+    /// firmware state left the Dell internal keyboard dead even
+    /// though the controller exists. All waits are bounded: a
+    /// machine with no PS/2 hardware must not hang here.
     pub fn new() -> Self {
-        Ps2Keyboard
+        let mut kb = Ps2Keyboard { config: 0xFF, scan_ack: false };
+        // Flush any stale output bytes.
+        for _ in 0..16 {
+            if !kb.data_ready() { break; }
+            let _ = kb.read_scancode();
+        }
+        // Enable first PS/2 port.
+        kb.write_command(0xAE);
+        // Read controller config, fix it, write it back:
+        // bit6 translation on, bit4 port-1 clock disable off,
+        // bit0 port-1 IRQ off (we poll; no IDT).
+        kb.write_command(0x20);
+        if let Some(cfg) = kb.read_data_timeout() {
+            let fixed = (cfg | 0x40) & !0x10 & !0x01;
+            kb.write_command(0x60);
+            kb.write_data(fixed);
+            kb.config = fixed;
+        }
+        // Enable scanning on the keyboard itself; expect ACK 0xFA
+        // (a BAT-complete 0xAA may arrive first).
+        for _ in 0..2 {
+            kb.write_data(0xF4);
+            match kb.read_data_timeout() {
+                Some(0xFA) => { kb.scan_ack = true; break; }
+                Some(0xAA) => {
+                    if kb.read_data_timeout() == Some(0xFA) {
+                        kb.scan_ack = true;
+                        break;
+                    }
+                }
+                Some(0xFE) => continue, // resend request
+                _ => break,
+            }
+        }
+        // Drain anything left (e.g. BAT byte) so it is not typed.
+        for _ in 0..16 {
+            if !kb.data_ready() { break; }
+            let _ = kb.read_scancode();
+        }
+        kb
+    }
+
+    fn wait_input_empty(&self) -> bool {
+        let mut status: Port<u8> = Port::new(PS2_STATUS_PORT);
+        for _ in 0..100_000 {
+            if unsafe { status.read() } & 0x02 == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn write_command(&self, cmd: u8) {
+        if self.wait_input_empty() {
+            let mut status: Port<u8> = Port::new(PS2_STATUS_PORT);
+            unsafe { status.write(cmd) };
+        }
+    }
+
+    fn write_data(&self, byte: u8) {
+        if self.wait_input_empty() {
+            let mut data: Port<u8> = Port::new(PS2_DATA_PORT);
+            unsafe { data.write(byte) };
+        }
+    }
+
+    fn read_data_timeout(&self) -> Option<u8> {
+        for _ in 0..200_000 {
+            if self.data_ready() {
+                return Some(self.read_scancode());
+            }
+        }
+        None
     }
 
     /// True if a scancode is waiting (status port `0x64`, bit 0).

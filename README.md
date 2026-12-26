@@ -1,14 +1,38 @@
-# CP/M 64 — a native 64-bit CP/M in Rust
+# CPM64 — a native 64-bit CP/M in Rust
 
-Version **0.2.0**. New in this release: a real BDOS drive table —
-drives A: through Z:, with per-drive filesystems, login/reset
-vectors, and working drive switching in the CCP (`B:`, `DIR B:`,
-`DRIVES`). A: is the primary ATA disk; B: is a second ATA
-drive/partition when one is present, otherwise a RAM disk.
+By Brett Bensley and Mark Bensley.
+
+Version **0.3.6**. New in this release: absent-COM1 detection — most modern laptops have no serial port, reads float to 0xFF, and the console's serial-first check entered a blocking receive that starved both USB and PS/2 keyboards (real Dell, v0.3.5: everything enumerated, nothing typed; QEMU has a real COM1 and hid it). The UART is now probed via its scratch register, ignored when absent, keyboards poll before serial, and the boot log prints COM1 present/absent. Version 0.3.5: USB keyboard input fixed on real hardware — the interrupt-IN report TRB is now queued only after SET_CONFIGURATION/SET_PROTOCOL (queueing it earlier let the device STALL the unconfigured endpoint, halting it in the xHC: enumerated and "ready" but never typed on a real Dell; QEMU NAKs instead), periodic endpoints carry Max ESIT Payload, error completions recover via Reset Endpoint + Set TR Dequeue + clear-halt, boot log prints keyboard endpoint/interval/protocol diagnostics, and the PS/2 controller is now initialised (port enable, translation, scanning) for internal laptop keyboards. Version 0.3.4: a tribute to Gary Kildall on the start screen, in this README, and in the on-disk README.TXT (see [Tribute](#tribute)). Version 0.3.3: USB enumeration powers every root port and waits for attach before scanning (after HCRST, Intel PCH ports come up unpowered, so v0.3.2 saw no connected devices on a real Dell), reset debounce + retry, and per-port boot diagnostics (legacy handoff outcome, USB2/USB3 port protocol map, CCS/PP port bitmaps, connected-port PORTSC, enumeration failure stage). Version 0.3.2 sized the xHCI DMA pool from controller capabilities (real controllers can demand up to 1023 scratchpad pages; the old fixed 256 KiB pool failed init with OutOfMemory on real hardware), capped enabled slots at 32, and printed slots/ports/scratchpads/DMA pool diagnostics. Version 0.3.1 added **BDOS function 100, get
+memory information** — a CPM64 extension (see
+[BDOS-entry ABI](#bdos-entry-abi-for-programs)) reporting total,
+allocator-pool and free RAM, kernel heap size/free, and the
+program layout (base, entry, maximum image size, stack), plus a
+`MEMINFO` demo program that prints it. Version 0.3.0 added
+**USB and internal-disk
+support for laptops** — an xHCI host-controller driver (the only
+USB controller modern laptops have) with HID boot-protocol
+keyboard and bulk-only mass storage, plus **AHCI** (SATA HDD/SSD)
+and **NVMe** (SSD) drivers for internal drives. Everything takes
+ordinary drive letters in the A:-Z: table (there are no special
+drive names): an installed internal disk is A:, else the boot
+stick's CP/M filesystem becomes A: and persists across reboots, a
+second stick becomes B:, and so on. New CCP commands: `USB`
+(rescan/list devices), `FORMAT d:` (format a drive, with
+confirmation), and `INSTALL` (install onto an internal HDD/SSD
+from the booted stick, typed ERASE confirmation). Previous
+release (0.2.0) added the BDOS drive table A:-Z:.
+
+**Real-hardware verified 2026-12-26** on a Dell laptop (service
+tag GJBXNQ2): booted from USB stick, USB storage persistent as
+drive A:, internal and external keyboards typing, and `DIR`,
+`DRIVES`, `MEMINFO` (8,075 MiB usable RAM reported), and `HELLO`
+all run. `INSTALL` onto an internal disk is QEMU-verified but
+has **not yet been hardware-tested** — treat it accordingly, and
+only ever point it at a disk you are willing to erase.
 
 A bootable x86-64 operating system that **is** CP/M, rewritten for
 64-bit. No emulation: the CCP (command processor), BDOS (file and
-console API, CP/M 2.2 functions 0–37) and BIOS (hardware drivers) are
+console API, CP/M 2.2 functions 0–37 plus CPM64 extension 100) and BIOS (hardware drivers) are
 all native Rust running on the bare metal. Programs are native 64-bit
 flat binaries that call the BDOS the CP/M way.
 
@@ -31,7 +55,8 @@ flat binaries that call the BDOS the CP/M way.
                        |  (crates/cpmfs)  |  entries, extents, 128-byte records
                        +--------+---------+
                        |  BIOS            |  serial COM1, framebuffer console,
-                       |  (crates/bios)   |  PS/2 keyboard, ATA PIO disk
+                       |  (crates/bios)   |  PS/2 + USB HID keyboard, ATA disk,
+                       |                  |  xHCI USB, AHCI + NVMe disks
                        +--------+---------+
                        |  kernel          |  bootloader entry, frame allocator,
                        |  (crates/kernel) |  heap, page-table mapping, program
@@ -43,13 +68,14 @@ flat binaries that call the BDOS the CP/M way.
 
 | Crate | Description |
 |---|---|
-| `crates/kernel` | The bootable kernel (`no_std`, `no_main`, `x86_64-unknown-none`). Entry via the `bootloader` crate, panic handler, frame allocator + heap, dual console, drive-table population (ATA probing + RAM disks), global BDOS, BDOS entry, program loader and context switch, CCP loop. |
+| `crates/kernel` | The bootable kernel (`no_std`, `no_main`, `x86_64-unknown-none`). Entry via the `bootloader` crate, panic handler, frame allocator + heap, dual console, USB + internal-storage initialisation (xHCI/AHCI/NVMe MMIO mapping + DMA pools, one PCI scan), drive-table population (ATA + AHCI/NVMe + USB probing, RAM-disk fallbacks), the in-OS installer (`INSTALL`), global BDOS, BDOS entry, program loader and context switch, CCP loop. |
 | `crates/cpmfs` | CP/M filesystem (`no_std` + `alloc`, host-testable). `Disk` trait, `RamDisk`, `CpmFs` (format/mount/list/create/read/write/delete/rename), 32-byte directory entries, extents, 128-byte records. |
-| `crates/bios` | Hardware drivers (`no_std` + `alloc`). Serial COM1 (`uart_16550`), framebuffer text console (`font8x8`, host-testable `TextGrid`), PS/2 keyboard (set-1 scancodes, shift/caps), ATA PIO LBA28 disk. |
-| `crates/bdos` | CP/M 2.2 BDOS functions 0–37 (`no_std` + `alloc`, host-testable). FCB handling, console I/O, file open/close/search/read/write/make/delete/rename, random access, DMA, user number, and a 26-entry drive table (A:-Z:) with login/read-only vectors and reset-drive semantics. Works on any `Disk` via the `cpmfs` trait. |
-| `crates/ccp` | Console Command Processor (`no_std` + `alloc`, host-testable). Prompt `A>`, built-ins DIR/ERA/REN/TYPE/SAVE/USER/DRIVES, validated drive switching (`B:`), drive-prefixed file arguments, BYE, and program running. Generic over a `System` trait the kernel implements on top of the BDOS. |
+| `crates/bios` | Hardware drivers (`no_std` + `alloc`). Serial COM1 (`uart_16550`), framebuffer text console (`font8x8`, host-testable `TextGrid`), PS/2 keyboard (set-1 scancodes, shift/caps), ATA PIO LBA28 disk, USB (PCI discovery, xHCI host controller polling with root-hub + external-hub enumeration, HID boot keyboard, bulk-only mass storage), AHCI SATA (polling, DMA EXT LBA48), and NVMe (polling, admin + one I/O queue pair). The pure protocol logic (`usb_pure`, `storage_pure`: descriptors, HID reports, BOT/SCSI packets, TRBs, AHCI/NVMe command structures, GPT parse/build) is host-tested. |
+| `crates/bdos` | CP/M 2.2 BDOS functions 0–37 plus CPM64 extension function 100 (get memory information) (`no_std` + `alloc`, host-testable). FCB handling, console I/O, file open/close/search/read/write/make/delete/rename, random access, DMA, user number, and a 26-entry drive table (A:-Z:) with login/read-only vectors and reset-drive semantics. Works on any `Disk` via the `cpmfs` trait. |
+| `crates/ccp` | Console Command Processor (`no_std` + `alloc`, host-testable). Prompt `A>`, built-ins DIR/ERA/REN/TYPE/SAVE/USER/DRIVES/FORMAT/USB/INSTALL, validated drive switching (`B:`), drive-prefixed file arguments, BYE, and program running. Generic over a `System` trait the kernel implements on top of the BDOS. |
 | `crates/cpm64-sys` | User library for native programs (`no_std`). `_start` (captures RBX), `bdos()` call wrapper, `print_str`/`print_char`/`read_char`/`read_line`, FCB file helpers (including per-drive FCBs), drive select/login-vector/reset helpers, `exit`. |
 | `crates/hello` | Demo native program. Prints `Hello from native CP/M!` via BDOS function 9 and exits via function 0. Built as a flat binary. |
+| `crates/meminfo` | Demo native program. Calls BDOS function 100 via `cpm64-sys` and prints the memory information. Built as a flat binary, seeded on the disk as `MEMINFO`. |
 | `crates/runner` | Host tool. Builds the UEFI disk image from the kernel (bootloader crate) and launches QEMU. |
 | `tools/mkdisk` | Host tool. Builds an 8 MiB CP/M disk image (`disk/cpm.img`) with the seed files (HELLO.TXT, README.TXT, HELLO). |
 | `tools/mkinstall` | Host tool. Builds the single install image (`disk/install.img`): the UEFI boot image plus the CP/M filesystem at a fixed LBA offset, with the GPT extended and the backup GPT relocated. |
@@ -88,7 +114,7 @@ install image — boot image + CP/M disk in one GPT disk, see
 [Install on real hardware](#install-on-real-hardware)).
 
 Prebuilt disk images are attached to each
-[GitHub release](https://github.com/bdbensley/cpm64-native/releases)
+[GitHub release](https://github.com/bdbensley/CPM64/releases)
 (`install.img`, `boot.img`, `cpm.img`, plus an install zip with the
 scripts) — they are release assets, not in git, since `install.img`
 exceeds GitHub's 100 MiB file limit. A source ZIP download therefore
@@ -105,13 +131,18 @@ display). Type at the `A>` prompt; `BYE` shuts QEMU down cleanly.
 Ctrl-A X quits the QEMU monitor if you get stuck.
 
 ```
-CP/M 64 v0.2.0 -- native 64-bit CP/M
+CPM64 v0.3.6 -- native 64-bit CP/M
 Booting...
-Disk: ATA CP/M filesystem found (drive A:)
-Drive B: embedded RAM disk (RAM disk), changes lost on reboot
+USB: xHCI controller at PCI 00:03.0 (8 ports)
+USB: port 2 storage 46f4:0001 slot 1
+USB: port 5 keyboard 0627:0001 slot 3
+USB keyboard ready
+Disk: USB CP/M filesystem found on install image (drive A:)
+Drive B: USB storage slot 2 LUN 0 (USB disk)
 
-CP/M 64 v0.2.0 -- native 64-bit CP/M
-(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, HELLO to run the demo.
+CPM64 v0.3.6 -- native 64-bit CP/M
+In tribute to Gary Kildall (1942-1994), creator of CP/M.
+(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, USB to rescan USB, HELLO to run the demo.
 A>DIR
 HELLO  HELLO.TXT  README.TXT
 A>TYPE HELLO.TXT
@@ -135,10 +166,12 @@ A>BYE
 
 ## Install on real hardware
 
-The OS runs on real UEFI hardware from a single USB stick (or an
-internal SATA drive). One image carries everything: the bootloader +
-kernel on the EFI system partition, and the CP/M filesystem at a
-fixed offset on the same disk.
+The OS runs on real UEFI hardware from a single USB stick or an
+internal HDD/SSD (SATA in AHCI mode, or NVMe). One image carries
+everything: the bootloader + kernel on the EFI system partition
+(ESP, with the fallback `EFI/BOOT/BOOTX64.EFI` path, so no NVRAM
+boot entry is needed — pick the disk in the firmware boot menu),
+and the CP/M filesystem at a fixed offset on the same disk.
 
 ### Build the install image
 
@@ -155,16 +188,47 @@ sudo ./install-usb.sh /dev/sdb
 
 The script shows `lsblk` for the target, makes you type the device
 name back to confirm (or pass `--yes`), then writes the image with
-`dd bs=4M conv=fsync` and `sync`. For an internal SATA drive instead:
+`dd bs=4M conv=fsync` and `sync`. For an internal HDD/SSD instead (SATA or NVMe), either write the
+image from a host Linux machine:
 
 ```sh
-sudo ./install-disk.sh /dev/sda
+lsblk                          # find the disk, e.g. /dev/sda or /dev/nvme0n1
+sudo ./install-disk.sh /dev/nvme0n1
 ```
+
+or boot the USB stick on the target machine and install from
+CP/M itself — no host computer needed:
+
+```
+A>INSTALL
+Install source: USB storage slot 1 LUN 0 (136 MiB)
+Disks:
+  1: NVMe ns1 <model> (512 MiB)
+  2: USB storage slot 1 LUN 0 (136 MiB) [source]
+INSTALL n installs CPM64 onto disk n, ERASING it.
+A>INSTALL 1
+INSTALL will ERASE disk 1: NVMe ns1 <model> (512 MiB)
+ALL data on that disk will be destroyed.
+Type ERASE 1 to confirm: ERASE 1
+...
+Installed on NVMe ns1 <model> (512 MiB). Remove the stick, reboot, and pick that
+disk in the firmware boot menu (Secure Boot off).
+```
+
+`INSTALL` copies the ESP and the CP/M filesystem (your files on
+A: included) from the boot stick, then writes a fresh GPT sized
+for the target disk (backup GPT at the end of the disk). It
+refuses to install onto the source disk itself, and drive
+letters backed by the target are remounted from the new
+filesystem afterwards. **Installing erases the target disk** —
+there is no dual-boot; the old partition table and the copied
+ranges are overwritten.
 
 **Safety warnings — read before running the installer:**
 
 * The installer **destroys all data on the target device**. There is
   no default device: you must name it on the command line.
+* With no device argument it lists the machine's disks and exits.
 * It refuses to run on a partition (e.g. `/dev/sdb1`), on a device
   that is not a block device, and on the device holding the root
   filesystem or any system mountpoint (`/`, `/usr`, `/var`, `/home`,
@@ -175,44 +239,71 @@ sudo ./install-disk.sh /dev/sda
   If in doubt, unplug every USB stick except the target and re-run
   `lsblk`.
 
-### Boot it
+### Boot it (laptop)
 
 Plug the stick in, boot the machine, pick the stick in the UEFI boot
 menu (or set it as the first boot device). **Secure Boot must be
-off** — the kernel is not signed. You should see:
+off** — the kernel is not signed. On a modern laptop (xHCI USB, no
+PS/2, SATA in AHCI mode) you should see something like:
 
 ```
-CP/M 64 v0.2.0 -- native 64-bit CP/M
+CPM64 v0.3.6 -- native 64-bit CP/M
 Booting...
-Disk: no CP/M filesystem on ATA; using embedded RAM disk (changes lost on reboot)
-Drive B: blank RAM disk (RAM disk), changes lost on reboot
+USB: xHCI controller at PCI 00:14.0 (16 ports)
+USB: port 1 storage ....:.... slot 1
+USB: port 3 keyboard ....:.... slot 2
+USB keyboard ready
+Disk: USB CP/M filesystem found on install image (drive A:)
+Drive B: embedded RAM disk (RAM disk), changes lost on reboot
 
-CP/M 64 v0.2.0 -- native 64-bit CP/M
-(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, HELLO to run the demo.
+CPM64 v0.3.6 -- native 64-bit CP/M
+In tribute to Gary Kildall (1942-1994), creator of CP/M.
+(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, USB to rescan USB, HELLO to run the demo.
 A>
 ```
 
-On a machine with a SATA drive in IDE/legacy mode that also carries
-a CP/M filesystem (e.g. the install image written to the internal
-drive), the disk line instead says the ATA filesystem was found, and
-files you save on A: persist across reboots. B: is then a second
-ATA filesystem if one probed clean, otherwise the embedded RAM
-disk.
+The built-in laptop keyboard is usually a USB HID device behind
+the xHCI controller (often behind an internal hub), so it works
+the same way an external USB keyboard does. A: is the boot stick
+itself — files saved on A: **persist across reboots**. Plug in a
+second stick and it becomes B: (or run `USB` to rescan after
+plugging one in; it takes the next free letter). A stick with no
+CP/M filesystem still gets a letter so you can `FORMAT` it — that
+erases the stick and writes the 8 MiB CP/M filesystem at sector 0
+(the rest of the stick is unused; there is no FAT support, so the
+stick will not be readable as files by Windows/Linux afterwards).
+
+Internal disks (AHCI SATA, NVMe) are probed after ATA and before
+USB: an internal disk carrying a CP/M filesystem — an installed
+system disk, or a data disk — wins A: over the boot stick, which
+takes the next letter. An internal disk with no CP/M filesystem
+gets a letter after the mountable filesystems so `FORMAT` (or
+`INSTALL`) has a target; its DRIVES label says so, and `FORMAT`
+on it erases the start of the disk. Booting from an installed
+internal disk prints e.g.:
+
+```
+AHCI: AHCI port 0 <model> (<size> MiB)
+NVMe: NVMe ns1 <model> (<size> MiB)
+Disk: NVMe disk CP/M filesystem found on install image (drive A:)
+```
 
 ### The fixed offset — why the CP/M disk lives at LBA 262144
 
-The kernel has **no USB driver**: it can only talk to ATA (IDE ports
-`0x1F0`). So it cannot read a filesystem off the USB stick at
-runtime. The install image solves this two ways:
+Before v0.3.0 the kernel had no USB driver and could only talk to
+ATA (IDE ports `0x1F0`), so it could not read a filesystem off the
+USB stick at runtime. The install image layout solves that, and
+still does on machines where USB enumeration fails:
 
 1. **Embedded RAM disk.** The full 8 MiB CP/M image is compiled into
    the kernel (`include_bytes!`). The bootloader already loads the
    kernel into RAM, so this works on any UEFI machine regardless of
    boot device. Writes live in RAM only — **lost on reboot**.
-2. **ATA probing at a fixed offset.** The same image also carries
-   the CP/M filesystem at a fixed LBA, so a machine with an ATA/SATA
-   disk in IDE/legacy mode can use it persistently (see
-   [Disk selection at boot](#disk-selection-at-boot)).
+2. **Probing at a fixed offset.** The same image also carries the
+   CP/M filesystem at a fixed LBA. The kernel probes ATA drives,
+   internal AHCI/NVMe disks, *and USB storage* at that offset, so
+   the boot stick (or an installed internal disk) is persistent
+   storage (see [Drive table at boot](#drive-table-at-boot)).
 
 The offset is **LBA 262144 (128 MiB)** — `INSTALL_CPM_LBA` in
 `crates/cpmfs/src/lib.rs`, the single source of truth shared by
@@ -243,29 +334,43 @@ partition's last LBA is exactly the last usable LBA.
 
 * **UEFI only, Secure Boot off.** No legacy BIOS boot, no signed
   kernel.
-* **USB sticks are boot-only.** The kernel has no USB driver, so a
-  USB stick can boot the OS but the OS cannot read or write it at
-  runtime. Files saved on a USB-only machine live in the embedded
-  RAM disk and are lost on reboot.
-* **ATA needs IDE/legacy mode.** The SATA controller must expose
-  the drive on the classic IDE ports (primary channel, `0x1F0`).
-  Most modern machines run SATA in AHCI mode by default — look for
-  an "IDE" / "Legacy" / "Compatibility" mode in the firmware setup.
-  Without it, the OS boots on the RAM disk.
-* **Drive table A:-Z:, two slots populated.** The BDOS drive table
-  holds 26 drives; this build populates A: (primary ATA disk, or
-  the embedded RAM disk) and B: (a second ATA filesystem when one
-  probes clean, otherwise a RAM disk). C:-Z: are empty slots —
-  selecting one reports `No drive X:` — until more drivers exist
-  (ATA secondary channel, AHCI, USB mass storage would mount into
-  the same table).
-* **No keyboard/mouse beyond PS/2 + serial.** The console is the
-  framebuffer + PS/2 keyboard (or serial COM1). USB keyboards work
-  only if the firmware emulates PS/2 for them (most do, in the
-  boot environment — once the OS is running, USB HID is not driven).
-* **QEMU is not real hardware.** The install path is verified in
-  QEMU (single-drive IDE and USB-storage boots — see below); real
-  machines vary, especially firmware USB boot and SATA modes.
+* **USB is xHCI only, polled.** Modern laptops are xHCI-only,
+  which is what the driver targets. Very old machines with only
+  UHCI/EHCI USB get no USB keyboard/storage (PS/2 + ATA still
+  work). Everything is polled — no interrupts — which is fine for
+  a keyboard and sector-at-a-time disk I/O. Only the first xHCI
+  controller found is used. External hubs are enumerated;
+  hot-plug is via the `USB` rescan command, not automatic, and
+  removing a stick that backs a drive letter makes that drive
+  report I/O errors until reboot.
+* **Internal disks: AHCI or NVMe mode, not RAID/VMD.** SATA is
+  driven through AHCI (the default on modern laptops); the old
+  ATA PIO driver still covers IDE/legacy mode on the classic
+  ports. NVMe SSDs are driven directly. Intel RST / RAID / VMD
+  mode hides the disks behind a different PCI class and is **not**
+  supported — switch the firmware storage mode to AHCI (SATA) or
+  NVMe. Note that switching modes can stop an existing Windows
+  install on that disk from booting; installing CPM64 erases
+  the disk anyway (no dual-boot).
+* **Drive letters are plain A:-Z:.** A:/B: are the first
+  mountable filesystems (ATA, then internal AHCI/NVMe, then USB)
+  with RAM-disk fallbacks; further filesystems and unformatted
+  internal/USB disks take C: onward. Empty slots report
+  `No drive X:`.
+* **No TRIM.** NVMe Dataset Management / SATA TRIM are never
+  sent; the 8 MiB CP/M filesystem reuses its blocks in place.
+  4K-native logical sectors work via read-modify-write.
+* **Keyboard: USB HID boot protocol + PS/2 + serial.** US layout,
+  shift/caps/ctrl (Ctrl-letter gives CP/M control codes). No mouse.
+* **QEMU is not real hardware.** USB boot/storage/keyboard are
+  verified on a real Dell laptop (see above) and USB, AHCI,
+  NVMe, and the install-from-stick flow are verified in QEMU
+  (see below); `INSTALL` to an internal disk has not yet been
+  run on real hardware. Real laptops vary: xHCI quirks,
+  internal-hub topology, firmware handoff, port routing on
+  older Intel chipsets (ports routed to a companion EHCI
+  controller are not switched to xHCI), AHCI controller
+  variants, and NVMe quirks.
 
 ## Test
 
@@ -286,10 +391,29 @@ panic):
 ```
 
 Install-path QEMU tests (single-drive IDE boot with persistence
-across a reboot, and USB-storage boot on the embedded RAM disk):
+across a reboot, and UHCI USB-storage boot on the embedded RAM
+disk):
 
 ```sh
 ./test-install.sh
+```
+
+Laptop QEMU test (xHCI only, no IDE: boot stick = A: persistent,
+data stick = B:, blank stick = C: + `FORMAT`, USB keyboard typed
+via QEMU monitor `sendkey`, persistence across reboot; then the
+same with keyboard/data stick behind a USB hub):
+
+```sh
+./test-usb.sh
+```
+
+Internal-disk QEMU tests (boot from AHCI and NVMe disks with
+persistence; install from the USB stick onto blank NVMe and AHCI
+disks — source refusal and wrong-confirmation cancel checked —
+then boot from the internal disk alone):
+
+```sh
+./test-internal.sh
 ```
 
 ## How to write a native program
@@ -333,6 +457,7 @@ The `cpm64-sys` API: `print_str`, `print_char`, `read_char`,
 `CPM64_VERSION` (native OS version), `get_current_disk`,
 `select_disk`, `get_login_vector`, `get_readonly_vector`,
 `write_protect_current_disk`, `reset_drives`, `reset_disk_system`,
+`get_memory_info` (function 100, below),
 and the `Fcb` type (`new` / `new_on_drive` / `set_drive`, plus
 `open`/`close`/`make`/`delete`/`read_seq`/`write_seq`/
 `read_random`/`write_random`/`set_random_record`), plus `exit`.
@@ -366,6 +491,47 @@ Program memory layout:
 
 BDOS function 0 (system reset) returns to the CCP. A bare `ret`
 from the program also returns to the CCP (via the exit stub).
+
+### BDOS function 100: get memory information (CPM64 extension)
+
+Function 100 is a CPM64 extension, numbered well clear of the
+CP/M 2.2 functions (0–37) and CP/M Plus additions. DE (arg1)
+points at a caller-supplied parameter block whose first `u32`
+holds the buffer capacity in bytes (at least 128). On success
+the BDOS fills the block and returns A=0, HL=layout version (1);
+if the address is 0 or the capacity is too small it returns
+A=0xFF, HL=required size (and writes the required size into the
+block when capacity allows). All fields are little-endian at
+fixed offsets; future versions may append fields, version-1
+offsets will not move:
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u32 | `size` (in: capacity, out: bytes written = 128) |
+| 4 | u32 | `version` (= 1) |
+| 8 | u64 | `total_usable_ram` — all usable RAM in the UEFI map |
+| 16 | u64 | `allocator_ram` — pool at/above 16 MiB the kernel allocates frames from |
+| 24 | u64 | `free_ram_estimate` — pool bytes not yet handed out (bump allocator; only decreases until reboot) |
+| 32 | u64 | `kernel_heap_size` (32 MiB) |
+| 40 | u64 | `kernel_heap_free` — live figure at call time |
+| 48 | u64 | `program_base` (0x400000) |
+| 56 | u64 | `program_entry` (0x400100) |
+| 64 | u64 | `program_max_image_size` — largest flat binary the loader accepts (60 KiB) |
+| 72 | u64 | `program_region_size` — bytes mapped for zero page + image (64 KiB) |
+| 80 | u64 | `stack_base` (0x500000) |
+| 88 | u64 | `stack_size` (64 KiB) |
+| 96 | u64 | `stack_top` (0x510000, initial RSP) |
+| 104 | u64 | `page_size` (4096) |
+| 112 | u64 | `default_dma` (0x400080) |
+| 120 | u64 | `flags` — bit 0: heap-free is live; bit 1: free-RAM estimate is live |
+
+Note the program limits this exposes: the loader still accepts at
+most a 60 KiB image in a 64 KiB region with a 64 KiB stack,
+however much RAM the machine has. Raising that cap is a separate
+future change; function 100 exists so programs can ask instead
+of assuming. In Rust, `cpm64_sys::get_memory_info()` wraps the
+call and returns a typed `MemoryInfo`. Type `MEMINFO` at the
+prompt to see it on your machine.
 
 ## Boot path
 
@@ -409,48 +575,58 @@ drive prefixes (`DIR B:`, `TYPE B:FILE.TXT`, `SAVE 1 B:F.BIN`,
 `B:HELLO`) act on that drive without switching, and `DRIVES`
 lists the populated slots.
 
-At boot the kernel populates two slots. It probes four ATA
-candidates in order — drive 1 sector 0, drive 0 sector 0, drive 0
-at LBA 262144 (install image), drive 1 at LBA 262144 — and:
+At boot the kernel collects mountable CP/M filesystems in
+priority order — four ATA candidates (drive 1 sector 0, drive 0
+sector 0, drive 0 at LBA 262144, drive 1 at LBA 262144), then
+internal AHCI/NVMe disks, then every USB mass-storage LUN in
+enumeration order (filesystem at sector 0 for a data disk/stick,
+else at LBA 262144 for an installed system disk or the
+boot/install stick) — and assigns letters:
 
-* **A:** is the first candidate with a valid CP/M filesystem
-  (drive responds **and** the `CPM64FS\0` magic is present — a GPT
-  disk or a too-small drive simply fails the probe). If none
-  probes clean, A: is the embedded RAM disk: the full CP/M image
-  compiled into the kernel (`include_bytes!`), mounted from RAM.
-  Works on any UEFI machine, including USB-only boot (the kernel
-  has no USB driver). Volatile: writes are lost on reboot.
-* **B:** is the next distinct candidate that probed clean (a
-  second ATA drive, or an install-offset filesystem on a disk A:
-  did not come from). Otherwise B: is a RAM disk: a copy of the
-  embedded image when A: is ATA, or a freshly formatted blank RAM
+* **A:** is the first mountable filesystem. If none probes clean,
+  A: is the embedded RAM disk (the CP/M image compiled into the
+  kernel; volatile).
+* **B:** is the next mountable filesystem, otherwise a RAM disk:
+  a copy of the embedded image, or a freshly formatted blank RAM
   disk (seeded with `BDRIVE.TXT`) when A: already is the embedded
   image.
+* **C:** onward are the remaining mountable filesystems, then any
+  internal/USB storage with no CP/M filesystem yet — those get a
+  letter so `FORMAT C:` (or `INSTALL`) can prepare them, but
+  selecting one fails to log in until formatted.
 
-The boot screen prints the A: line (`Disk: ...`) and a `Drive B:`
-line, so you can see what each letter is. ATA = persistent (files
-survive a reboot); RAM disk = volatile (files are lost on reboot).
-Slots C:-Z: stay empty in this build — the BIOS ATA driver covers
-only the primary IDE channel, and there is no AHCI or USB
-mass-storage driver yet; either would populate more slots of the
-same table.
+There are no special drive names: internal and USB storage are
+plain letters, exactly like ATA. The boot screen prints a `Disk:`
+line for A: and a `Drive X:` line for every other populated
+letter. ATA, internal, and USB drives persist across reboots;
+RAM disks do not.
+Sticks plugged in after boot are picked up by the CCP `USB`
+command (rescan) and take the next free letters.
 
-## Known limitations (v0.2)
+## Known limitations (v0.3)
 
 * **Ring 0 only.** Everything (kernel, CCP, programs) runs in ring 0
   with no privilege separation or memory protection — authentic to
   CP/M, and it keeps v1 tractable.
-* **Polling keyboard, no IDT/interrupts.** The PS/2 keyboard and
-  serial port are polled; there is no interrupt descriptor table. A
-  CPU fault with no IDT triple-faults and resets the machine.
-* **Two populated drives.** The drive table supports A:-Z:, but
-  this build populates only A: and B: (see
-  [Drive table at boot](#drive-table-at-boot)). C:-Z: report
-  `No drive X:` until more storage drivers exist.
+* **Polling everything, no IDT/interrupts.** PS/2, serial, and USB
+  (xHCI event ring) are all polled; there is no interrupt
+  descriptor table. A CPU fault with no IDT triple-faults and
+  resets the machine.
+* **USB: xHCI only, first controller, boot-protocol HID, BOT
+  storage.** No UHCI/EHCI, no USB audio/network/etc., no FAT.
+  Device removal is not reclaimed (slot/DMA memory leaks until
+  reboot; a removed stick's drive letter reports I/O errors).
+  Older Intel chipsets that route ports to a companion EHCI
+  controller are not switched over to xHCI.
+* **Internal storage: first AHCI + first NVMe controller,
+  polled, one command at a time.** No NCQ, no ATAPI, no port
+  multipliers, no RAID/VMD, no TRIM, no dual-boot install.
+  AHCI disks need LBA48; NVMe namespaces are capped at 16
+  probed. Logical sector sizes other than 512/4096 are skipped.
 * **No real clock.** There is no timer/RTC driver yet.
-* **RAM disk volatility.** RAM drives (B: by default, A: on a
-  USB-only machine) lose all changes on reboot; ATA drives
-  persist — see [Install on real hardware](#install-on-real-hardware).
+* **RAM disk volatility.** RAM drives (the A:/B: fallbacks when
+  no ATA/internal/USB filesystem probes clean) lose all changes
+  on reboot; ATA, internal, and USB drives persist.
 * **Program size limit.** Programs are limited to 64 KiB of code
   (16 pages); larger programs fail to load.
 * **Program frames are leaked.** The bump frame allocator has no
@@ -476,16 +652,29 @@ same table.
 * Real-time clock driver.
 * Z80/8080 `.COM` compatibility layer (optional — an 8080 emulator
   as a *program*, not in the kernel).
-* Booting on real hardware (USB stick / hard disk). — **Done for the
-  install path**: `disk/install.img` + `install-usb.sh` /
-  `install-disk.sh` boot in QEMU as a single IDE drive (persistent
-  ATA disk at the fixed offset) and as a USB stick (embedded RAM
-  disk). Real-machine testing (firmware USB boot, SATA IDE/legacy
-  mode) still to be done by a human with hardware.
-* More populated drives: ATA secondary channel, AHCI, and USB
-  mass storage mounting into the A:-Z: drive table. — **Drive
-  table done in v0.2** (A: + B: populated); the extra storage
-  drivers are still to come.
+* Booting on real hardware (USB stick / hard disk). — **Done from
+  USB stick** on a real Dell laptop 2026-12-26 (persistent USB
+  A:, internal + external keyboards, DIR/DRIVES/MEMINFO/HELLO).
+  Still to do: `INSTALL` onto a real internal disk, and testing
+  across more machines.
+* More populated drives: ATA secondary channel. — **Drive table
+  done in v0.2; USB mass storage, AHCI, and NVMe done in v0.3**
+  (xHCI + HID keyboard, internal HDD/SSD install + run, laptop
+  target).
+
+## Tribute
+
+CPM64 is offered in tribute to Gary Kildall (1942–1994), who created
+CP/M at Digital Research and, with it, much of the shape of the
+personal-computer operating system. This is an independent tribute
+project by Brett Bensley and Mark Bensley; it is not affiliated with
+or endorsed by Digital Research or the Kildall estate. CP/M is a
+trademark of its respective owner.
+
+## Support
+
+Support the efforts by contributions to Venmo @Brett-Bensley-2, or
+PayPal https://www.paypal.me/BrettBensley or bdbensley@gmail.com
 
 ## License
 

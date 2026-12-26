@@ -1,6 +1,8 @@
 //! CP/M 2.2 BDOS (Basic Disk Operating System), native 64-bit Rust.
 //!
-//! The BDOS implements CP/M 2.2 functions 0-37. It works against a
+//! The BDOS implements CP/M 2.2 functions 0-37, plus CPM64
+//! extension function 100 (get memory information; see
+//! [`MemoryInfo`]). It works against a
 //! [`cpmfs::CpmFs`] filesystem (backed by any [`cpmfs::Disk`]) and a
 //! [`Console`] trait (implemented by the kernel's dual console).
 //!
@@ -64,6 +66,153 @@ pub const MAX_DRIVES: usize = 26;
 /// this is the native OS release version.
 pub const OS_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// BDOS function number of the CPM64 memory-information extension.
+/// Deliberately far above the CP/M 2.2 range (0-37) and the CP/M
+/// Plus additions (38-40, ...), so it cannot collide with a classic
+/// function if more of those are ever implemented.
+pub const FUNC_GET_MEMORY_INFO: u8 = 100;
+
+/// Version of the [`MemoryInfo`] parameter-block layout.
+pub const MEMORY_INFO_VERSION: u32 = 1;
+/// Size in bytes of the version-1 [`MemoryInfo`] parameter block.
+pub const MEMORY_INFO_SIZE: u32 = 128;
+
+/// `MemoryInfo.flags` bit: `kernel_heap_free` is a live figure
+/// (not merely the heap size repeated).
+pub const MEMINFO_FLAG_HEAP_FREE_VALID: u64 = 1 << 0;
+/// `MemoryInfo.flags` bit: `free_ram_estimate` is a live figure
+/// from the frame allocator (not merely the allocator total).
+pub const MEMINFO_FLAG_FREE_RAM_VALID: u64 = 1 << 1;
+
+/// Memory information returned by BDOS function 100
+/// ([`FUNC_GET_MEMORY_INFO`], a CPM64 extension).
+///
+/// The caller passes the address of a parameter block in DE (arg1).
+/// On entry the block's first `u32` (`size`) holds the caller's
+/// buffer capacity in bytes; it must be at least
+/// [`MEMORY_INFO_SIZE`]. On success the BDOS fills the block, sets
+/// `size` to the layout size it wrote and `version` to the layout
+/// version, and returns A=0, HL=version. If the address is 0 or the
+/// capacity is too small, nothing is written except (when capacity
+/// is at least 4) the required size in `size`, and the call returns
+/// A=0xFF, HL=required size. All fields are little-endian; the
+/// layout is fixed by offset, never by Rust struct layout:
+///
+/// | Offset | Type | Field |
+/// |---|---|---|
+/// | 0 | u32 | `size` (in: capacity, out: bytes written) |
+/// | 4 | u32 | `version` |
+/// | 8 | u64 | `total_usable_ram` |
+/// | 16 | u64 | `allocator_ram` |
+/// | 24 | u64 | `free_ram_estimate` |
+/// | 32 | u64 | `kernel_heap_size` |
+/// | 40 | u64 | `kernel_heap_free` |
+/// | 48 | u64 | `program_base` |
+/// | 56 | u64 | `program_entry` |
+/// | 64 | u64 | `program_max_image_size` |
+/// | 72 | u64 | `program_region_size` |
+/// | 80 | u64 | `stack_base` |
+/// | 88 | u64 | `stack_size` |
+/// | 96 | u64 | `stack_top` |
+/// | 104 | u64 | `page_size` |
+/// | 112 | u64 | `default_dma` |
+/// | 120 | u64 | `flags` |
+///
+/// Future versions may append fields and bump `version`; version-1
+/// offsets will not move. Fields the kernel cannot supply are 0,
+/// with the matching `flags` bit clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryInfo {
+    /// All usable RAM the UEFI memory map reported, in bytes.
+    pub total_usable_ram: u64,
+    /// Usable RAM at/above the frame allocator's floor (16 MiB):
+    /// the pool the kernel actually allocates frames from.
+    pub allocator_ram: u64,
+    /// Estimate of allocator RAM not yet handed out. The allocator
+    /// is a bump allocator (frames are not reclaimed), so this only
+    /// ever decreases until reboot.
+    pub free_ram_estimate: u64,
+    /// Kernel heap size in bytes.
+    pub kernel_heap_size: u64,
+    /// Kernel heap bytes currently free.
+    pub kernel_heap_free: u64,
+    /// Base of the program address space (zero page).
+    pub program_base: u64,
+    /// Program entry / load address.
+    pub program_entry: u64,
+    /// Largest flat-binary image the loader accepts, in bytes.
+    pub program_max_image_size: u64,
+    /// Bytes mapped for the program region (zero page + image).
+    pub program_region_size: u64,
+    /// Base of the program stack.
+    pub stack_base: u64,
+    /// Program stack size in bytes.
+    pub stack_size: u64,
+    /// Initial stack pointer (top of the program stack).
+    pub stack_top: u64,
+    /// Hardware page size in bytes.
+    pub page_size: u64,
+    /// Default DMA address for a program.
+    pub default_dma: u64,
+    /// Validity flags (`MEMINFO_FLAG_*`).
+    pub flags: u64,
+}
+
+impl MemoryInfo {
+    /// The program-layout fields as the kernel maps them, with the
+    /// machine-dependent figures zeroed. The kernel overwrites the
+    /// machine figures (via [`Bdos::set_memory_info`]) at boot and
+    /// refreshes the live ones before each function-100 dispatch.
+    pub const fn program_layout() -> Self {
+        Self {
+            total_usable_ram: 0,
+            allocator_ram: 0,
+            free_ram_estimate: 0,
+            kernel_heap_size: 0,
+            kernel_heap_free: 0,
+            program_base: PROGRAM_BASE,
+            program_entry: PROGRAM_ENTRY,
+            program_max_image_size: PROGRAM_MAX_IMAGE_SIZE,
+            program_region_size: PROGRAM_REGION_SIZE,
+            stack_base: PROGRAM_STACK_BASE,
+            stack_size: PROGRAM_STACK_SIZE,
+            stack_top: PROGRAM_STACK_BASE + PROGRAM_STACK_SIZE,
+            page_size: PAGE_SIZE,
+            default_dma: DEFAULT_DMA,
+            flags: 0,
+        }
+    }
+
+    /// Serialize to the version-1 parameter-block layout.
+    pub fn to_bytes(&self) -> [u8; MEMORY_INFO_SIZE as usize] {
+        let mut b = [0u8; MEMORY_INFO_SIZE as usize];
+        b[0..4].copy_from_slice(&MEMORY_INFO_SIZE.to_le_bytes());
+        b[4..8].copy_from_slice(&MEMORY_INFO_VERSION.to_le_bytes());
+        let fields = [
+            self.total_usable_ram,
+            self.allocator_ram,
+            self.free_ram_estimate,
+            self.kernel_heap_size,
+            self.kernel_heap_free,
+            self.program_base,
+            self.program_entry,
+            self.program_max_image_size,
+            self.program_region_size,
+            self.stack_base,
+            self.stack_size,
+            self.stack_top,
+            self.page_size,
+            self.default_dma,
+            self.flags,
+        ];
+        for (i, v) in fields.iter().enumerate() {
+            let off = 8 + i * 8;
+            b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+}
+
 /// What backs a drive slot. The BDOS only needs the label for
 /// reporting (e.g. the CCP's DRIVES command); all kinds behave the
 /// same through the [`cpmfs::Disk`] trait.
@@ -75,6 +224,12 @@ pub enum DriveKind {
     Partition,
     /// A RAM disk (volatile; contents lost on reboot).
     Ram,
+    /// A USB mass-storage disk.
+    Usb,
+    /// An internal SATA disk on an AHCI controller.
+    Ahci,
+    /// An internal NVMe namespace.
+    Nvme,
     /// Backing store not described (host tests, legacy single disk).
     Unknown,
 }
@@ -85,6 +240,9 @@ impl DriveKind {
             DriveKind::Ata => "ATA disk",
             DriveKind::Partition => "ATA partition",
             DriveKind::Ram => "RAM disk",
+            DriveKind::Usb => "USB disk",
+            DriveKind::Ahci => "AHCI disk",
+            DriveKind::Nvme => "NVMe disk",
             DriveKind::Unknown => "disk",
         }
     }
@@ -315,6 +473,9 @@ pub struct Bdos<'a, D: Disk + ?Sized, C: Console + ?Sized> {
     search_drive: u8,
     search_pos: usize,
     search_batch_start: usize,
+    /// Memory figures served by function 100. Starts as the bare
+    /// program layout; the kernel supplies the machine figures.
+    memory_info: MemoryInfo,
 }
 
 /// Base of a program's address space (the "zero page", like CP/M's
@@ -326,6 +487,19 @@ pub const PROGRAM_BASE: u64 = 0x400000;
 pub const PROGRAM_ENTRY: u64 = 0x400100;
 /// Default DMA for a program (BASE + 0x80, like CP/M).
 pub const DEFAULT_DMA: u64 = PROGRAM_BASE + 0x80;
+/// Hardware page size.
+pub const PAGE_SIZE: u64 = 4096;
+/// Bytes mapped for the program region (zero page + image): 64 KiB.
+/// The kernel loader maps exactly this much at [`PROGRAM_BASE`].
+pub const PROGRAM_REGION_SIZE: u64 = 64 * 1024;
+/// Largest flat-binary image the loader accepts: the region minus
+/// the first page (the entry point sits 0x100 into it, and the
+/// loader keeps a page of headroom), 60 KiB.
+pub const PROGRAM_MAX_IMAGE_SIZE: u64 = PROGRAM_REGION_SIZE - PAGE_SIZE;
+/// Base of the program stack.
+pub const PROGRAM_STACK_BASE: u64 = 0x500000;
+/// Program stack size: 64 KiB.
+pub const PROGRAM_STACK_SIZE: u64 = 64 * 1024;
 
 impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
     /// Single-disk constructor (legacy): the filesystem becomes A:.
@@ -349,6 +523,7 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
             search_drive: 0,
             search_pos: 0,
             search_batch_start: 0,
+            memory_info: MemoryInfo::program_layout(),
         };
         bdos.current_disk = bdos.default_drive();
         let current = bdos.current_disk;
@@ -1064,6 +1239,55 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         0
     }
 
+    /// Supply the memory figures function 100 reports. The kernel
+    /// calls this at boot and refreshes the live figures (heap
+    /// free, free-RAM estimate) before each dispatch.
+    pub fn set_memory_info(&mut self, info: MemoryInfo) {
+        self.memory_info = info;
+    }
+
+    /// The memory figures function 100 would report right now.
+    pub fn memory_info(&self) -> MemoryInfo {
+        self.memory_info
+    }
+
+    /// Function 100 (CPM64 extension): write the [`MemoryInfo`]
+    /// parameter block at `addr`. See [`MemoryInfo`] for the
+    /// layout and the size/version handshake. Returns
+    /// (A, HL): (0, version) on success, (0xFF, required size)
+    /// if `addr` is 0 or the caller's capacity is too small.
+    pub fn get_memory_info(&mut self, addr: u64) -> (u8, u32) {
+        if addr == 0 {
+            return (0xFF, MEMORY_INFO_SIZE);
+        }
+        let mut cap = [0u8; 4];
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.ptr(addr), cap.as_mut_ptr(), 4);
+        }
+        let capacity = u32::from_le_bytes(cap);
+        if capacity < MEMORY_INFO_SIZE {
+            if capacity >= 4 {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        MEMORY_INFO_SIZE.to_le_bytes().as_ptr(),
+                        self.ptr(addr),
+                        4,
+                    );
+                }
+            }
+            return (0xFF, MEMORY_INFO_SIZE);
+        }
+        let bytes = self.memory_info.to_bytes();
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.ptr(addr),
+                MEMORY_INFO_SIZE as usize,
+            );
+        }
+        (0, MEMORY_INFO_VERSION)
+    }
+
     // ----- dispatch -----
 
     /// Dispatch a BDOS call. `func` is the CP/M function number (C
@@ -1131,6 +1355,10 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
             37 => {
                 self.reset_drives(arg as u32);
                 BdosResult::ok(0)
+            }
+            FUNC_GET_MEMORY_INFO => {
+                let (a, hl) = self.get_memory_info(arg);
+                BdosResult::ok_hl(a, hl)
             }
             _ => BdosResult::ok(0), // functions 38/40 unimplemented
         }
@@ -1242,6 +1470,84 @@ mod tests {
         let r = bdos.dispatch(12, 0);
         assert_eq!(r.a, 0);
         assert_eq!(r.hl, 0x0022);
+        let _ = &mut mem;
+    }
+
+    #[test]
+    fn memory_info_layout_is_fixed_offsets() {
+        let info = MemoryInfo {
+            total_usable_ram: 0x1_0000_0000,
+            allocator_ram: 0xF000_0000,
+            free_ram_estimate: 0xE000_0000,
+            kernel_heap_size: 32 * 1024 * 1024,
+            kernel_heap_free: 20 * 1024 * 1024,
+            flags: MEMINFO_FLAG_HEAP_FREE_VALID | MEMINFO_FLAG_FREE_RAM_VALID,
+            ..MemoryInfo::program_layout()
+        };
+        let b = info.to_bytes();
+        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        assert_eq!(u32_at(0), MEMORY_INFO_SIZE);
+        assert_eq!(u32_at(4), MEMORY_INFO_VERSION);
+        assert_eq!(u64_at(8), 0x1_0000_0000);
+        assert_eq!(u64_at(16), 0xF000_0000);
+        assert_eq!(u64_at(24), 0xE000_0000);
+        assert_eq!(u64_at(32), 32 * 1024 * 1024);
+        assert_eq!(u64_at(40), 20 * 1024 * 1024);
+        assert_eq!(u64_at(48), 0x400000);
+        assert_eq!(u64_at(56), 0x400100);
+        assert_eq!(u64_at(64), PROGRAM_MAX_IMAGE_SIZE);
+        assert_eq!(u64_at(72), 64 * 1024);
+        assert_eq!(u64_at(80), 0x500000);
+        assert_eq!(u64_at(88), 64 * 1024);
+        assert_eq!(u64_at(96), 0x510000);
+        assert_eq!(u64_at(104), 4096);
+        assert_eq!(u64_at(112), 0x400080);
+        assert_eq!(u64_at(120), 0b11);
+    }
+
+    #[test]
+    fn memory_info_dispatch_writes_block() {
+        let (mut disk, mut console, mut mem) = make_bdos();
+        let fs = setup(&mut disk);
+        let base = mem.as_ptr() as u64;
+        let mut bdos = Bdos::new(fs, &mut console, base);
+        let mut info = MemoryInfo::program_layout();
+        info.total_usable_ram = 8 * 1024 * 1024 * 1024;
+        info.kernel_heap_size = 32 * 1024 * 1024;
+        bdos.set_memory_info(info);
+        // Caller buffer at offset 0x1000, capacity in first u32.
+        mem[0x1000..0x1004].copy_from_slice(&MEMORY_INFO_SIZE.to_le_bytes());
+        let r = bdos.dispatch(FUNC_GET_MEMORY_INFO, 0x1000);
+        assert_eq!(r.a, 0);
+        assert_eq!(r.hl, MEMORY_INFO_VERSION);
+        let u64_at =
+            |o: usize| u64::from_le_bytes(mem[0x1000 + o..0x1000 + o + 8].try_into().unwrap());
+        assert_eq!(u64_at(8), 8 * 1024 * 1024 * 1024);
+        assert_eq!(u64_at(32), 32 * 1024 * 1024);
+        assert_eq!(u64_at(56), PROGRAM_ENTRY);
+        let _ = &mut mem;
+    }
+
+    #[test]
+    fn memory_info_rejects_small_or_null_buffer() {
+        let (mut disk, mut console, mut mem) = make_bdos();
+        let fs = setup(&mut disk);
+        let base = mem.as_ptr() as u64;
+        let mut bdos = Bdos::new(fs, &mut console, base);
+        // Null address.
+        let r = bdos.dispatch(FUNC_GET_MEMORY_INFO, 0);
+        assert_eq!(r.a, 0xFF);
+        assert_eq!(r.hl, MEMORY_INFO_SIZE);
+        // Capacity too small: required size is written back.
+        mem[0x1000..0x1004].copy_from_slice(&64u32.to_le_bytes());
+        let r = bdos.dispatch(FUNC_GET_MEMORY_INFO, 0x1000);
+        assert_eq!(r.a, 0xFF);
+        assert_eq!(r.hl, MEMORY_INFO_SIZE);
+        assert_eq!(
+            u32::from_le_bytes(mem[0x1000..0x1004].try_into().unwrap()),
+            MEMORY_INFO_SIZE
+        );
         let _ = &mut mem;
     }
 

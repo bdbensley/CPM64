@@ -1,7 +1,8 @@
 //! Dual console: output goes to both the framebuffer and the serial
-//! port; input comes from the PS/2 keyboard or the serial port,
-//! whichever has data. The serial side is what makes automated QEMU
-//! testing possible.
+//! port; input comes from the USB HID keyboard, the PS/2 keyboard,
+//! or the serial port, whichever has data. The serial side is what
+//! makes automated QEMU testing possible; the USB keyboard is what
+//! makes a modern laptop (no PS/2) usable.
 
 use bdos::Console;
 use bios::{FramebufferConsole, KeyEvent, KeyboardState, Ps2Keyboard, Serial};
@@ -23,6 +24,16 @@ impl DualConsole {
         }
     }
 
+    /// PS/2 init outcome for the boot log (internal keyboard).
+    pub fn ps2_diag(&self) -> alloc::string::String {
+        alloc::format!(
+            "PS/2 keyboard: config {:02x}, scanning {}; serial COM1 {}",
+            self.keyboard.config,
+            if self.keyboard.scan_ack { "ACK" } else { "no ACK" },
+            if self.serial.present { "present" } else { "absent (ignored)" }
+        )
+    }
+
     /// Write a string directly (early boot, before the BDOS exists).
     pub fn write_str(&mut self, s: &str) {
         for b in s.bytes() {
@@ -32,12 +43,15 @@ impl DualConsole {
 }
 
 impl Console for DualConsole {
-    /// Blocking read. Polls serial first, then the PS/2 keyboard.
+    /// Blocking read. Polls serial, USB keyboard, then PS/2.
     /// Translates key events to bytes (Enter -> CR, Backspace -> 0x08).
     fn read_char(&mut self) -> u8 {
         loop {
-            if self.serial.data_ready() {
-                return self.serial.read_byte();
+            // Keyboards first: serial is a test/debug path, and an
+            // absent UART must never starve real keyboards (v0.3.5
+            // Dell: floating COM1 status blocked here forever).
+            if let Some(b) = crate::usb::poll_keyboard() {
+                return b;
             }
             if self.keyboard.data_ready() {
                 let scancode = self.keyboard.read_scancode();
@@ -57,6 +71,9 @@ impl Console for DualConsole {
                     }
                 }
             }
+            if self.serial.data_ready() {
+                return self.serial.read_byte();
+            }
             core::hint::spin_loop();
         }
     }
@@ -69,7 +86,9 @@ impl Console for DualConsole {
     }
 
     fn char_ready(&mut self) -> bool {
-        self.serial.data_ready() || self.keyboard.data_ready()
+        self.serial.data_ready()
+            || crate::usb::keyboard_ready()
+            || self.keyboard.data_ready()
     }
 
     /// Printer output: routed to the serial port in v1.

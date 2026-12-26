@@ -1,0 +1,12 @@
+[package]
+name = "meminfo"
+version = "0.3.6"
+edition = "2021"
+description = "Demo program printing BDOS function 100 memory information"
+
+[[bin]]
+name = "meminfo"
+path = "src/main.rs"
+
+[dependencies]
+cpm64-sys = { path = "../cpm64-sys" }

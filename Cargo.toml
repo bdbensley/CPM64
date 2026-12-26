@@ -8,6 +8,7 @@ members = [
     "crates/ccp",
     "crates/cpm64-sys",
     "crates/hello",
+    "crates/meminfo",
     "crates/runner",
     "tools/mkdisk",
     "tools/mkinstall",

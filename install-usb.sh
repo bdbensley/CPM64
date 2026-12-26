@@ -1,5 +1,6 @@
 #!/bin/bash
-# Write the CP/M 64 install image (disk/install.img) to a USB stick.
+# Write the CPM64 install image (disk/install.img) to a USB stick.
+# In tribute to Gary Kildall (1942-1994), creator of CP/M.
 #
 # Usage: ./install-usb.sh /dev/sdX [--yes]
 #   /dev/sdX   the USB stick (whole disk, e.g. /dev/sdb -- NOT a
@@ -8,7 +9,10 @@
 #              system disks; use with care).
 #
 # install-disk.sh is the same script with --disk: it writes the image
-# to an internal SATA drive instead (same safety checks).
+# to an internal HDD/SSD (SATA or NVMe, e.g. /dev/sda or
+# /dev/nvme0n1) instead (same safety checks). You can also install
+# from the booted stick itself with the CCP INSTALL command, no
+# host computer needed.
 #
 # WARNING: this overwrites the entire target device. The script
 # refuses to run on the device holding the root filesystem and on
@@ -33,11 +37,12 @@ for arg in "$@"; do
 done
 
 KIND="USB stick"
-[ "$DISK_MODE" -eq 1 ] && KIND="internal SATA drive"
+[ "$DISK_MODE" -eq 1 ] && KIND="internal HDD/SSD"
 
 if [ -z "$DEV" ]; then
-    echo "usage: $0 /dev/sdX [--yes]" >&2
-    echo "  No default device. Run 'lsblk' to find your $KIND, then name it explicitly." >&2
+    echo "usage: $0 /dev/sdX [--yes]   (internal NVMe: /dev/nvme0n1)" >&2
+    echo "  No default device. Name your $KIND explicitly. Disks on this machine:" >&2
+    lsblk -d -o NAME,SIZE,MODEL,TRAN >&2 || true
     exit 2
 fi
 if [ "$(id -u)" -ne 0 ]; then
@@ -58,7 +63,7 @@ if [ ! -b "$DEV" ]; then
 fi
 # Whole disk only (type "disk", or "loop" for testing with losetup) --
 # never a partition.
-TYPE=$(lsblk -no TYPE "$DEV" 2>/dev/null || echo "?")
+TYPE=$(lsblk -dno TYPE "$DEV" 2>/dev/null || echo "?")
 case "$TYPE" in
     disk|loop) ;;
     *) echo "error: $DEV is a $TYPE device, not a whole disk (did you mean a partition?)" >&2
@@ -66,7 +71,7 @@ case "$TYPE" in
 esac
 
 BASE=$(basename "$DEV")
-SIZE=$(lsblk -no SIZE "$DEV")
+SIZE=$(lsblk -dno SIZE "$DEV")
 
 echo "Target $KIND: $DEV ($SIZE)"
 lsblk "$DEV"
@@ -104,7 +109,7 @@ EOF
 # --- Confirmation -------------------------------------------------------
 if [ "$YES" -ne 1 ]; then
     echo ""
-    echo "ALL DATA on $DEV ($SIZE) will be DESTROYED and replaced with the CP/M 64 install image."
+    echo "ALL DATA on $DEV ($SIZE) will be DESTROYED and replaced with the CPM64 install image."
     echo "To confirm, type the device name ($BASE) exactly, or Ctrl-C to abort:"
     read -r -p "> " ANSWER || { echo "aborted"; exit 1; }
     if [ "$ANSWER" != "$BASE" ]; then
@@ -124,13 +129,15 @@ dd if="$IMG" of="$DEV" bs=4M status=progress conv=fsync
 sync
 
 echo ""
-echo "Done. $DEV now holds the CP/M 64 install image."
+echo "Done. $DEV now holds the CPM64 install image."
 if [ "$DISK_MODE" -eq 1 ]; then
-    echo "Boot from this drive (UEFI, Secure Boot off)."
-    echo "The OS will use the CP/M filesystem on this drive (persistent)."
+    echo "Boot from this drive (UEFI boot menu, Secure Boot off; the ESP"
+    echo "uses the fallback EFI/BOOT/BOOTX64.EFI path, no NVRAM entry needed)."
+    echo "SATA must be in AHCI mode (not RAID/VMD); NVMe works as-is."
+    echo "The OS will use the CP/M filesystem on this drive as A: (persistent)."
 else
-    echo "Boot from this USB stick (UEFI, Secure Boot off)."
-    echo "On a machine with a SATA drive in IDE/legacy mode, the OS will"
-    echo "use that drive's CP/M filesystem if one exists; otherwise it"
-    echo "runs from the embedded RAM disk (changes lost on reboot)."
+    echo "Boot from this USB stick (UEFI boot menu, Secure Boot off)."
+    echo "A: is the stick itself (persistent). To install onto an internal"
+    echo "HDD/SSD, run INSTALL at the A> prompt. If an internal disk already"
+    echo "has CPM64 installed, it wins A: and the stick takes B:."
 fi

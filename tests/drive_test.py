@@ -43,13 +43,16 @@ OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
 
 BASE_EXPECTED = [
-    ("banner", "CP/M 64 v0.2.0"),
+    ("banner", "CPM64 v0.3.1"),
     ("prompt", "A>"),
     ("dir hello.txt", "HELLO.TXT"),
     ("dir readme.txt", "README.TXT"),
     ("dir hello program", "HELLO"),
     ("type hello.txt", "Hello from drive A!"),
     ("hello program", "Hello from native CP/M!"),
+    ("meminfo program", "CPM64 memory information (BDOS function 100, layout v1)"),
+    ("meminfo heap", "Kernel heap:"),
+    ("meminfo max image", "Max program image:"),
 ]
 
 FORBIDDEN = [
@@ -61,7 +64,7 @@ FORBIDDEN = [
 MODE_DISK_MSG = {
     "two-drive": "Disk: ATA CP/M filesystem found (drive A:)",
     "single-drive": "Disk: ATA CP/M filesystem found on install image, ATA drive 0 (drive A:)",
-    "usb": "Disk: no CP/M filesystem on ATA; using embedded RAM disk (changes lost on reboot)",
+    "usb": "Disk: no CP/M filesystem on ATA, internal disk, or USB; using embedded RAM disk (changes lost on reboot)",
 }
 
 
@@ -181,7 +184,7 @@ def run_session(label, qemu_args, commands, expected, prompt_timeout=60):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Drive CP/M 64 in QEMU over serial")
+    ap = argparse.ArgumentParser(description="Drive CPM64 in QEMU over serial")
     ap.add_argument("--mode", choices=["two-drive", "single-drive", "usb"],
                     default="two-drive")
     ap.add_argument("--image", default=INSTALL_IMG,
@@ -206,7 +209,7 @@ def main():
         ]
         _, f = run_session(
             "two-drive", qemu_args,
-            ["DIR", "SAVE 1 EARLY.BIN", "TYPE HELLO.TXT", "HELLO", "DRIVES", "B:", "DIR",
+            ["DIR", "SAVE 1 EARLY.BIN", "TYPE HELLO.TXT", "HELLO", "MEMINFO", "DRIVES", "B:", "DIR",
              "SAVE 1 BTEST.BIN", "DIR", "A:", "DIR B:", "Z:", "BYE"],
             BASE_EXPECTED + [
                 ("disk source", disk_msg),
@@ -238,7 +241,7 @@ def main():
         ]
         _, f = run_session(
             "single-drive", qemu_args,
-            ["DIR", "TYPE HELLO.TXT", "HELLO", "SAVE 1 TEST.BIN", "DIR",
+            ["DIR", "TYPE HELLO.TXT", "HELLO", "MEMINFO", "SAVE 1 TEST.BIN", "DIR",
              "B:", "SAVE 1 BTEST.BIN", "A:", "DIR B:", "BYE"],
             expected,
         )
@@ -265,7 +268,7 @@ def main():
         ]
         _, f = run_session(
             "usb", qemu_args,
-            ["DIR", "TYPE HELLO.TXT", "HELLO", "B:", "TYPE BDRIVE.TXT", "A:", "BYE"],
+            ["DIR", "TYPE HELLO.TXT", "HELLO", "MEMINFO", "B:", "TYPE BDRIVE.TXT", "A:", "BYE"],
             BASE_EXPECTED + [
                 ("disk source", disk_msg),
                 ("drive B boot line", "Drive B: blank RAM disk"),

@@ -19,7 +19,10 @@
 //! program can be loaded at the same addresses.
 
 use crate::memory::BootFrameAllocator;
-use bdos::{PROGRAM_BASE, PROGRAM_ENTRY};
+use bdos::{
+    PROGRAM_BASE, PROGRAM_ENTRY, PROGRAM_MAX_IMAGE_SIZE, PROGRAM_REGION_SIZE,
+    PROGRAM_STACK_BASE, PROGRAM_STACK_SIZE,
+};
 use ccp::ProgramError;
 use core::sync::atomic::AtomicU64;
 use x86_64::structures::paging::FrameAllocator;
@@ -30,12 +33,13 @@ use x86_64::{
     VirtAddr,
 };
 
-/// Program stack: 64 KiB at 0x500000..0x510000, RSP starts at the top.
-pub const PROGRAM_STACK_BASE: u64 = 0x500000;
-pub const PROGRAM_STACK_PAGES: usize = 16;
-pub const PROGRAM_STACK_TOP: u64 = PROGRAM_STACK_BASE + (PROGRAM_STACK_PAGES as u64) * 4096;
-/// Maximum program size: 64 KiB (16 pages) of code.
-pub const PROGRAM_MAX_PAGES: usize = 16;
+/// Program stack pages (64 KiB at 0x500000, RSP starts at the top).
+/// The layout constants themselves live in the bdos crate so BDOS
+/// function 100 reports exactly what the loader maps.
+pub const PROGRAM_STACK_PAGES: usize = (PROGRAM_STACK_SIZE / 4096) as usize;
+pub const PROGRAM_STACK_TOP: u64 = PROGRAM_STACK_BASE + PROGRAM_STACK_SIZE;
+/// Pages mapped for the program region (zero page + image): 16.
+pub const PROGRAM_MAX_PAGES: usize = (PROGRAM_REGION_SIZE / 4096) as usize;
 
 /// Saved kernel stack pointer (points at the callee-saved registers
 /// pushed by `switch_to_program`). Restored by `exit_stub`.
@@ -112,7 +116,7 @@ pub fn run_program(
     args: &str,
     bdos_entry: u64,
 ) -> Result<(), ProgramError> {
-    if image.len() > PROGRAM_MAX_PAGES * 4096 - 4096 {
+    if image.len() as u64 > PROGRAM_MAX_IMAGE_SIZE {
         return Err(ProgramError::LoadFailed);
     }
     // Unmap any previous program (so the addresses are free). The

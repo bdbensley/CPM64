@@ -9,10 +9,12 @@
 
 use crate::memory::BootFrameAllocator;
 use crate::program;
-use crate::{bdos_entry_addr, bdos_lock};
+use crate::{bdos_entry_addr, bdos_lock, publish_memory_stats};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use alloc::boxed::Box;
 use bdos::{Fcb, PROGRAM_BASE};
+use cpmfs::{CpmFs, Disk};
 use ccp::{ProgramError, System};
 use x86_64::structures::paging::OffsetPageTable;
 
@@ -385,6 +387,8 @@ impl<'a> System for KernelSystem<'a> {
             // The program region stays mapped after exit (for SAVE).
             self.program_loaded = true;
         }
+        // Loading allocated frames; refresh function 100's figures.
+        publish_memory_stats(self.frame_allocator);
         result
     }
 
@@ -402,6 +406,79 @@ impl<'a> System for KernelSystem<'a> {
             core::ptr::copy_nonoverlapping(PROGRAM_BASE as *const u8, data.as_mut_ptr(), n);
         }
         self.write_file(drive, name, &data)
+    }
+
+    fn format_drive(&mut self, drive: u8) -> Result<(), String> {
+        bdos_lock(|bdos| {
+            let slot = match bdos.drives.get_mut(drive as usize) {
+                Some(Some(slot)) => slot,
+                _ => {
+                    return Err(alloc::format!(
+                        "No drive {}:",
+                        (b'A' + drive) as char
+                    ))
+                }
+            };
+            slot.fs
+                .format()
+                .map_err(|e| alloc::format!("Format failed: {:?}", e))?;
+            slot.reset();
+            let _ = slot.login();
+            // Refresh the label (an unformatted disk's label says
+            // "FORMAT to use" until now).
+            match slot.kind {
+                bdos::DriveKind::Usb => slot.label = "USB storage (formatted)",
+                bdos::DriveKind::Ahci => slot.label = "AHCI disk (formatted)",
+                bdos::DriveKind::Nvme => slot.label = "NVMe disk (formatted)",
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+
+    fn usb_command(&mut self) -> Vec<String> {
+        let (mut lines, new_storage) = crate::usb::rescan();
+        // Mount newly appeared storage into the first free letters.
+        for device in &new_storage {
+            let boot = crate::disk::usb_boot_drive(device);
+            let letter = bdos_lock(|bdos| {
+                (0..26u8).find(|&l| !bdos.drive_present(l))
+            });
+            match letter {
+                Some(letter) => {
+                    let disk: &'static mut (dyn Disk + Send) = Box::leak(boot.disk);
+                    let fs = CpmFs::new(disk);
+                    crate::install::register_letter(letter, boot.raw);
+                    let label: &'static str =
+                        Box::leak(boot.label.into_boxed_str());
+                    let kind = boot.source.kind();
+                    bdos_lock(|bdos| {
+                        bdos.mount_drive(letter, fs, kind, label);
+                    });
+                    lines.push(alloc::format!(
+                        "Drive {}: {} ({})",
+                        (b'A' + letter) as char,
+                        label,
+                        kind.label()
+                    ));
+                }
+                None => lines.push(String::from("USB: no free drive letter")),
+            }
+        }
+        lines.extend(crate::usb::device_lines());
+        lines
+    }
+
+    fn install_list(&mut self) -> Vec<String> {
+        crate::install::install_list()
+    }
+
+    fn install_target(&mut self, n: u32) -> Result<String, String> {
+        crate::install::install_target(n)
+    }
+
+    fn install_execute(&mut self, n: u32) -> Vec<String> {
+        crate::install::install_execute(n)
     }
 
     fn exit(&mut self) {

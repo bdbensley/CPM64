@@ -32,6 +32,20 @@ const LINE_STATUS: u16 = COM1_BASE + 5;
 /// Serial port wrapper (COM1).
 pub struct Serial {
     port: SerialPort,
+    /// True only if a real UART answered the scratch-register probe.
+    /// Most modern laptops have no COM1: reads from the absent port
+    /// float to 0xFF, so line-status bit 0 reads "data ready"
+    /// forever. The console checked serial first and entered a
+    /// blocking receive, never polling USB/PS/2 — both keyboards
+    /// dead on a real Dell (v0.3.5) while QEMU (real COM1) worked.
+    pub present: bool,
+}
+
+/// Pure decision for the UART probe: a real 16550 scratch register
+/// (base+7) stores what was written; an absent port floats (usually
+/// 0xFF for every read).
+pub fn uart_present_from_scratch(readback_a: u8, readback_b: u8) -> bool {
+    readback_a == 0xA5 && readback_b == 0x5A
 }
 
 impl Serial {
@@ -46,6 +60,20 @@ impl Serial {
     /// `in`/`out` instructions; do not call it in host tests.
     pub fn new() -> Self {
         let mut port = unsafe { SerialPort::new(COM1_BASE) };
+
+        // Probe for a real UART before trusting any status bit:
+        // write two patterns to the scratch register and read back.
+        let present = unsafe {
+            let mut scratch: Port<u8> = Port::new(COM1_BASE + 7);
+            scratch.write(0xA5);
+            let a = scratch.read();
+            scratch.write(0x5A);
+            let b = scratch.read();
+            uart_present_from_scratch(a, b)
+        };
+        if !present {
+            return Self { port, present };
+        }
 
         // Program the UART directly for 9600 8N1, FIFO on.
         // (See the module docs: uart_16550's init() is 38400-only.)
@@ -74,12 +102,14 @@ impl Serial {
         }
 
         let _ = &mut port;
-        Self { port }
+        Self { port, present }
     }
 
     /// Send one byte verbatim (no terminal backspace translation).
     pub fn write_byte(&mut self, b: u8) {
-        self.port.send_raw(b);
+        if self.present {
+            self.port.send_raw(b);
+        }
     }
 
     /// Send a string, byte by byte.
@@ -99,6 +129,9 @@ impl Serial {
     /// `SerialPort` keeps its line-status accessor private, so this
     /// reads the line-status register directly.
     pub fn data_ready(&mut self) -> bool {
+        if !self.present {
+            return false;
+        }
         let mut line_status: Port<u8> = Port::new(LINE_STATUS);
         unsafe { line_status.read() & 0x01 != 0 }
     }
@@ -108,5 +141,19 @@ impl core::fmt::Write for Serial {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         Serial::write_str(self, s);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uart_present_from_scratch;
+
+    #[test]
+    fn scratch_readback_identifies_real_uart() {
+        assert!(uart_present_from_scratch(0xA5, 0x5A));
+        // Absent port floats high on every read (the Dell case).
+        assert!(!uart_present_from_scratch(0xFF, 0xFF));
+        assert!(!uart_present_from_scratch(0x00, 0x00));
+        assert!(!uart_present_from_scratch(0xA5, 0xFF));
     }
 }

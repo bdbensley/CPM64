@@ -17,8 +17,13 @@ RUSTFLAGS="-C link-arg=-Tcrates/hello/link.ld -C relocation-model=static" cargo 
 "$OBJCOPY" -O binary target/x86_64-unknown-none/debug/hello disk/hello.bin
 echo "   disk/hello.bin ($(stat -c%s disk/hello.bin) bytes)"
 
+echo "== meminfo program (flat binary) =="
+RUSTFLAGS="-C link-arg=-Tcrates/meminfo/link.ld -C relocation-model=static" cargo +nightly build --target x86_64-unknown-none -p meminfo
+"$OBJCOPY" -O binary target/x86_64-unknown-none/debug/meminfo disk/meminfo.bin
+echo "   disk/meminfo.bin ($(stat -c%s disk/meminfo.bin) bytes)"
+
 echo "== CP/M disk image =="
-cargo run -q -p mkdisk -- disk/cpm.img disk/hello.bin
+cargo run -q -p mkdisk -- disk/cpm.img disk/hello.bin disk/meminfo.bin
 
 echo "== kernel + UEFI boot image =="
 cargo +nightly build -p runner

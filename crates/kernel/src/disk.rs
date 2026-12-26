@@ -1,45 +1,47 @@
-//! Disk layer: an adapter that makes the bios ATA driver look like a
-//! [`cpmfs::Disk`], the boot-time drive-table population, and the
-//! RAM-disk fallbacks (seeded from the full embedded CP/M disk image).
+//! Disk layer: adapters that make the bios ATA driver and USB mass
+//! storage look like a [`cpmfs::Disk`], the boot-time drive-table
+//! population, and the RAM-disk fallbacks (seeded from the full
+//! embedded CP/M disk image).
 //!
-//! The kernel fills the BDOS drive table (A:-Z:) at boot. This build
-//! populates two slots:
+//! Drive letters are always ordinary A:-Z: (there are no special
+//! USB drive names in CPM64). Assignment at boot, in order:
 //!
-//! * **A:** the primary disk — the first ATA candidate (below) that
-//!   carries a CP/M filesystem, else the embedded RAM disk.
-//! * **B:** a second ATA candidate (another drive, or a CP/M
-//!   filesystem at the install offset on a disk A: did not come
-//!   from), else a RAM disk: a copy of the embedded image when A: is
-//!   ATA, or a freshly formatted blank RAM disk when A: already is
-//!   the embedded image.
-//!
-//! Slots C:-Z: stay empty until more hardware drivers exist (the
-//! BIOS ATA driver covers the primary IDE channel only; there is no
-//! AHCI or USB mass-storage driver yet — either would mount into
-//! this same table).
+//! * Mountable CP/M filesystems are collected in priority order:
+//!   ATA candidates first (below), then internal AHCI/NVMe disks,
+//!   then USB storage LUNs in enumeration order (CP/M filesystem
+//!   at sector 0, else at the install offset `INSTALL_CPM_LBA` —
+//!   the boot stick case, which makes the boot stick itself
+//!   persistent storage). An installed internal disk therefore
+//!   wins A: over the boot stick, which takes the next letter.
+//! * **A:** is the first mountable filesystem, else the embedded
+//!   RAM disk. **B:** is the next mountable filesystem, else a RAM
+//!   disk (copy of the embedded image, or blank if A: already is
+//!   the embedded image). **C:** onward are the remaining mountable
+//!   filesystems, then any internal/USB storage with no CP/M
+//!   filesystem yet (so `FORMAT C:` has a target; selecting such a
+//!   drive fails to log in until formatted).
 //!
 //! ATA candidates, probed in order:
 //! 1. ATA drive 1 (primary slave), sector 0 — the two-drive QEMU
 //!    setup (`disk/boot.img` + `disk/cpm.img`).
 //! 2. ATA drive 0 (primary master), sector 0 — a bare CP/M image
 //!    attached as the only drive.
-//! 3. ATA drive 0 at `INSTALL_CPM_LBA` — the single install image
-//!    (`disk/install.img`): GPT + ESP, then the CP/M filesystem at a
-//!    fixed offset. This is the real-hardware case: one USB stick or
-//!    SATA drive carrying both the boot image and the CP/M disk.
+//! 3. ATA drive 0 at `INSTALL_CPM_LBA` — the single install image.
 //! 4. ATA drive 1 at `INSTALL_CPM_LBA` — same, on the slave.
 //!
 //! The embedded RAM disk is the CP/M image compiled into the kernel
 //! (`include_bytes!`), so any UEFI machine can boot and run even
-//! with no ATA disk at all (e.g. USB-only boot, where the kernel
-//! has no USB driver and cannot read the stick at runtime).
-//! Volatile: writes are lost on reboot.
+//! with no usable disk at all. Volatile: writes are lost on reboot.
 
+use crate::storage::{InternalDisk, InternalDiskAdapter, RawId};
+use crate::usb::UsbDiskAdapter;
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use bdos::DriveKind;
+use bios::usb::StorageDevice;
 use bios::AtaDisk;
-use cpmfs::{CpmFs, Disk, DiskError, RamDisk, OffsetDisk, INSTALL_CPM_LBA, DISK_SIZE};
+use cpmfs::{CpmFs, Disk, DiskError, OffsetDisk, RamDisk, DISK_SIZE, INSTALL_CPM_LBA};
 
 /// The CP/M disk image is 8 MiB = 16384 sectors.
 pub const CPM_DISK_SECTORS: u64 = DISK_SIZE / 512;
@@ -98,38 +100,100 @@ pub enum DiskSource {
     /// Freshly formatted blank RAM disk (volatile). Used for B:
     /// when A: already is the embedded image.
     RamBlank,
+    /// USB mass storage, CP/M filesystem at sector 0 (data stick).
+    Usb { slot: u8, lun: u8 },
+    /// USB mass storage, CP/M filesystem at `INSTALL_CPM_LBA`
+    /// (the boot/install stick — persistent).
+    UsbInstall { slot: u8, lun: u8 },
+    /// USB mass storage with no CP/M filesystem yet (FORMAT target).
+    UsbUnformatted { slot: u8, lun: u8 },
+    /// Internal AHCI/NVMe disk, CP/M filesystem at sector 0.
+    Internal { kind: DriveKind },
+    /// Internal AHCI/NVMe disk, CP/M filesystem at
+    /// `INSTALL_CPM_LBA` (installed system disk).
+    InternalInstall { kind: DriveKind },
+    /// Internal disk with no CP/M filesystem yet (FORMAT target;
+    /// FORMAT erases the start of the disk).
+    InternalUnformatted { kind: DriveKind },
 }
 
 impl DiskSource {
-    /// One-line boot message for this source (without trailing CRLF).
-    pub fn message(&self) -> &'static str {
+    /// One-line boot message for this source as drive A:
+    /// (without trailing CRLF).
+    pub fn message(&self) -> String {
         match self {
-            DiskSource::AtaDrive1 => "Disk: ATA CP/M filesystem found (drive A:)",
+            DiskSource::AtaDrive1 => {
+                String::from("Disk: ATA CP/M filesystem found (drive A:)")
+            }
             DiskSource::AtaDrive0 => {
-                "Disk: ATA CP/M filesystem found on ATA drive 0 (drive A:)"
+                String::from("Disk: ATA CP/M filesystem found on ATA drive 0 (drive A:)")
             }
-            DiskSource::AtaDrive0Install => {
-                "Disk: ATA CP/M filesystem found on install image, ATA drive 0 (drive A:)"
+            DiskSource::AtaDrive0Install => String::from(
+                "Disk: ATA CP/M filesystem found on install image, ATA drive 0 (drive A:)",
+            ),
+            DiskSource::AtaDrive1Install => String::from(
+                "Disk: ATA CP/M filesystem found on install image, ATA drive 1 (drive A:)",
+            ),
+            DiskSource::RamEmbedded => String::from(
+                "Disk: no CP/M filesystem on ATA, internal disk, or USB; using embedded RAM disk (changes lost on reboot)",
+            ),
+            DiskSource::RamBlank => {
+                String::from("Disk: blank RAM disk (changes lost on reboot)")
             }
-            DiskSource::AtaDrive1Install => {
-                "Disk: ATA CP/M filesystem found on install image, ATA drive 1 (drive A:)"
+            DiskSource::Usb { .. } => {
+                String::from("Disk: USB CP/M filesystem found (drive A:)")
             }
-            DiskSource::RamEmbedded => {
-                "Disk: no CP/M filesystem on ATA; using embedded RAM disk (changes lost on reboot)"
+            DiskSource::UsbInstall { .. } => String::from(
+                "Disk: USB CP/M filesystem found on install image (drive A:)",
+            ),
+            DiskSource::UsbUnformatted { .. } => {
+                String::from("Disk: USB storage without CP/M filesystem (drive A:)")
             }
-            DiskSource::RamBlank => "Disk: blank RAM disk (changes lost on reboot)",
+            DiskSource::Internal { kind } => alloc::format!(
+                "Disk: {} CP/M filesystem found (drive A:)",
+                kind.label()
+            ),
+            DiskSource::InternalInstall { kind } => alloc::format!(
+                "Disk: {} CP/M filesystem found on install image (drive A:)",
+                kind.label()
+            ),
+            DiskSource::InternalUnformatted { kind } => alloc::format!(
+                "Disk: {} without CP/M filesystem (drive A:)",
+                kind.label()
+            ),
         }
     }
 
     /// Short label for the drive table / DRIVES listing.
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            DiskSource::AtaDrive1 => "ATA drive 1",
-            DiskSource::AtaDrive0 => "ATA drive 0",
-            DiskSource::AtaDrive0Install => "install image, ATA drive 0",
-            DiskSource::AtaDrive1Install => "install image, ATA drive 1",
-            DiskSource::RamEmbedded => "embedded RAM disk",
-            DiskSource::RamBlank => "blank RAM disk",
+            DiskSource::AtaDrive1 => String::from("ATA drive 1"),
+            DiskSource::AtaDrive0 => String::from("ATA drive 0"),
+            DiskSource::AtaDrive0Install => String::from("install image, ATA drive 0"),
+            DiskSource::AtaDrive1Install => String::from("install image, ATA drive 1"),
+            DiskSource::RamEmbedded => String::from("embedded RAM disk"),
+            DiskSource::RamBlank => String::from("blank RAM disk"),
+            DiskSource::Usb { slot, lun } => {
+                alloc::format!("USB storage slot {} LUN {}", slot, lun)
+            }
+            DiskSource::UsbInstall { slot, lun } => {
+                alloc::format!("install image, USB storage slot {} LUN {}", slot, lun)
+            }
+            DiskSource::UsbUnformatted { slot, lun } => alloc::format!(
+                "USB storage slot {} LUN {} (no CP/M filesystem - FORMAT to use)",
+                slot,
+                lun
+            ),
+            // Internal labels carry the model string; BootDrive
+            // overrides label() with the full description.
+            DiskSource::Internal { kind } => alloc::format!("{} disk", kind.label()),
+            DiskSource::InternalInstall { kind } => {
+                alloc::format!("install image, {} disk", kind.label())
+            }
+            DiskSource::InternalUnformatted { kind } => alloc::format!(
+                "{} disk (no CP/M filesystem - FORMAT to use)",
+                kind.label()
+            ),
         }
     }
 
@@ -141,6 +205,12 @@ impl DiskSource {
                 DriveKind::Partition
             }
             DiskSource::RamEmbedded | DiskSource::RamBlank => DriveKind::Ram,
+            DiskSource::Usb { .. }
+            | DiskSource::UsbInstall { .. }
+            | DiskSource::UsbUnformatted { .. } => DriveKind::Usb,
+            DiskSource::Internal { kind }
+            | DiskSource::InternalInstall { kind }
+            | DiskSource::InternalUnformatted { kind } => *kind,
         }
     }
 }
@@ -182,7 +252,7 @@ pub const CPM_IMG: &[u8] = include_bytes!("../../../disk/cpm.img");
 /// Seed files for the RAM disk fallback-of-last-resort (used only if
 /// the embedded image somehow fails to mount — e.g. a stale build).
 pub const HELLO_TXT: &[u8] = b"Hello from drive A!\r\nThis is a sample text file for TYPE.\r\n";
-pub const README_TXT: &[u8] = b"CP/M 64 -- native 64-bit CP/M\r\n\r\nThis disk was created by mkdisk.\r\nCommands: DIR, TYPE, ERA, REN, SAVE, USER, DRIVES, B:, BYE\r\nPrograms: HELLO\r\n";
+pub const README_TXT: &[u8] = b"CPM64 -- native 64-bit CP/M\r\n\r\nThis disk was created by mkdisk.\r\nCommands: DIR, TYPE, ERA, REN, SAVE, USER, DRIVES, FORMAT, USB, INSTALL, B:, BYE\r\nPrograms: HELLO\r\n";
 
 /// The HELLO program flat binary, embedded in the kernel so the
 /// fallback RAM disk can carry it. Built by build.sh before the kernel.
@@ -237,54 +307,226 @@ pub fn make_blank_ram_disk() -> RamDisk {
 pub struct BootDrive {
     pub disk: Box<dyn Disk + Send>,
     pub source: DiskSource,
+    /// Full label for DRIVES/boot lines (model strings included).
+    pub label: String,
+    /// Raw disk backing this letter, if the installer can address
+    /// it (AHCI/NVMe/USB; ATA PIO drives are not raw-addressable).
+    pub raw: Option<RawId>,
 }
 
-/// Probe the ATA candidates and build the boot drive list: index 0
-/// is A:, index 1 is B:. Always returns two drives (see the module
-/// docs for the A:/B: assignment rules).
-pub fn select_drives() -> Vec<BootDrive> {
-    // Probe every candidate; keep the successes in priority order.
+impl BootDrive {
+    fn new(disk: Box<dyn Disk + Send>, source: DiskSource) -> Self {
+        let label = source.label();
+        BootDrive {
+            disk,
+            source,
+            label,
+            raw: None,
+        }
+    }
+}
+
+/// Try one USB storage LUN: CP/M filesystem at sector 0 first
+/// (data stick), then at the install offset (boot stick). Returns
+/// the boot drive and whether it mounted.
+fn try_usb(device: &StorageDevice) -> (BootDrive, bool) {
+    let total512 = device.num_blocks * (device.block_size as u64) / 512;
+    for (base, source) in [
+        (
+            0u64,
+            DiskSource::Usb {
+                slot: device.slot_id,
+                lun: device.lun,
+            },
+        ),
+        (
+            INSTALL_CPM_LBA,
+            DiskSource::UsbInstall {
+                slot: device.slot_id,
+                lun: device.lun,
+            },
+        ),
+    ] {
+        if total512 < base + CPM_DISK_SECTORS {
+            continue;
+        }
+        let mut boxed: Box<dyn Disk + Send> = Box::new(UsbDiskAdapter {
+            device: *device,
+            base_lba512: base,
+            sectors: CPM_DISK_SECTORS,
+        });
+        let ok = {
+            let mut fs = CpmFs::new(&mut *boxed);
+            fs.mount().is_ok()
+        };
+        if ok {
+            let mut boot = BootDrive::new(boxed, source);
+            boot.raw = Some(RawId::Usb {
+                slot: device.slot_id,
+                lun: device.lun,
+            });
+            return (boot, true);
+        }
+    }
+    // No CP/M filesystem: still assign a letter (FORMAT target),
+    // windowed at sector 0.
+    let mut boot = BootDrive::new(
+        Box::new(UsbDiskAdapter {
+            device: *device,
+            base_lba512: 0,
+            sectors: CPM_DISK_SECTORS.min(total512),
+        }),
+        DiskSource::UsbUnformatted {
+            slot: device.slot_id,
+            lun: device.lun,
+        },
+    );
+    boot.raw = Some(RawId::Usb {
+        slot: device.slot_id,
+        lun: device.lun,
+    });
+    (boot, false)
+}
+
+/// Build a boot drive for a newly appeared USB storage LUN (rescan
+/// path): same probing as at boot.
+pub fn usb_boot_drive(device: &StorageDevice) -> BootDrive {
+    try_usb(device).0
+}
+
+/// Try one internal disk: CP/M filesystem at sector 0 first
+/// (data disk), then at the install offset (installed system
+/// disk). Returns the boot drive and whether it mounted.
+fn try_internal(disk: &InternalDisk) -> (BootDrive, bool) {
+    let kind = disk.kind();
+    for (base, source) in [
+        (0u64, DiskSource::Internal { kind }),
+        (INSTALL_CPM_LBA, DiskSource::InternalInstall { kind }),
+    ] {
+        if disk.sectors512() < base + CPM_DISK_SECTORS {
+            continue;
+        }
+        let mut boxed: Box<dyn Disk + Send> = Box::new(InternalDiskAdapter {
+            id: disk.raw_id(),
+            base_lba512: base,
+            sectors: CPM_DISK_SECTORS,
+        });
+        let ok = {
+            let mut fs = CpmFs::new(&mut *boxed);
+            fs.mount().is_ok()
+        };
+        if ok {
+            let mut boot = BootDrive::new(boxed, source);
+            boot.label = if base == 0 {
+                disk.describe()
+            } else {
+                alloc::format!("install image, {}", disk.describe())
+            };
+            boot.raw = Some(disk.raw_id());
+            return (boot, true);
+        }
+    }
+    let mut boot = BootDrive::new(
+        Box::new(InternalDiskAdapter {
+            id: disk.raw_id(),
+            base_lba512: 0,
+            sectors: CPM_DISK_SECTORS.min(disk.sectors512()),
+        }),
+        DiskSource::InternalUnformatted { kind },
+    );
+    boot.label = alloc::format!(
+        "{} (no CP/M filesystem - FORMAT erases disk start)",
+        disk.describe()
+    );
+    boot.raw = Some(disk.raw_id());
+    (boot, false)
+}
+
+/// Populate the drive table. Returns (letter, drive) pairs with
+/// 0-based letters; A: and B: are always present (see module docs
+/// for the assignment rules).
+pub fn select_drives(
+    usb_storage: &[StorageDevice],
+    internal: &[InternalDisk],
+) -> Vec<(u8, BootDrive)> {
+    // Mountable filesystems in priority order: ATA, then USB.
     let candidates: [(u8, u64, DiskSource); 4] = [
         (1, 0, DiskSource::AtaDrive1),
         (0, 0, DiskSource::AtaDrive0),
         (0, INSTALL_CPM_LBA, DiskSource::AtaDrive0Install),
         (1, INSTALL_CPM_LBA, DiskSource::AtaDrive1Install),
     ];
-    let mut found: Vec<(u8, u64, BootDrive)> = Vec::new();
+    let mut mountable: Vec<BootDrive> = Vec::new();
+    let mut seen_ata: Vec<(u8, u64)> = Vec::new();
     for (drive, base_lba, source) in candidates {
+        if seen_ata.contains(&(drive, base_lba)) {
+            continue;
+        }
         if let Some(disk) = try_ata(drive, base_lba) {
-            found.push((drive, base_lba, BootDrive { disk, source }));
+            seen_ata.push((drive, base_lba));
+            mountable.push(BootDrive::new(disk, source));
+        }
+    }
+    let mut unformatted: Vec<BootDrive> = Vec::new();
+    for disk in internal {
+        let (boot, mounted) = try_internal(disk);
+        if mounted {
+            mountable.push(boot);
+        } else {
+            unformatted.push(boot);
+        }
+    }
+    for device in usb_storage {
+        let (boot, mounted) = try_usb(device);
+        if mounted {
+            mountable.push(boot);
+        } else {
+            unformatted.push(boot);
         }
     }
 
-    if found.is_empty() {
-        // No ATA filesystem anywhere: A: = embedded image, B: = blank RAM.
-        return alloc::vec![
-            BootDrive {
-                disk: Box::new(make_ram_disk()),
-                source: DiskSource::RamEmbedded,
-            },
-            BootDrive {
-                disk: Box::new(make_blank_ram_disk()),
-                source: DiskSource::RamBlank,
-            },
-        ];
-    }
-
-    // A: is the first candidate that probed clean.
-    let (a_drive, a_lba, a) = found.remove(0);
-    // B: is the next distinct candidate (another drive, or the
-    // install-offset filesystem on a disk A: did not come from);
-    // otherwise the embedded image as a RAM disk.
-    let b = match found
-        .into_iter()
-        .find(|(drive, base_lba, _)| (*drive, *base_lba) != (a_drive, a_lba))
-    {
-        Some((_, _, boot)) => boot,
-        None => BootDrive {
-            disk: Box::new(make_ram_disk()),
-            source: DiskSource::RamEmbedded,
-        },
+    let mut result: Vec<(u8, BootDrive)> = Vec::new();
+    let mut next_letter = 0u8;
+    let mut push = |result: &mut Vec<(u8, BootDrive)>, boot: BootDrive| {
+        if next_letter < 26 {
+            result.push((next_letter, boot));
+            next_letter += 1;
+        }
     };
-    alloc::vec![a, b]
+
+    // A: first mountable, else embedded RAM disk.
+    let a_is_embedded = mountable.is_empty();
+    if mountable.is_empty() {
+        push(
+            &mut result,
+            BootDrive::new(Box::new(make_ram_disk()), DiskSource::RamEmbedded),
+        );
+    } else {
+        push(&mut result, mountable.remove(0));
+    }
+    // B: next mountable, else RAM (embedded copy, or blank when A:
+    // already is the embedded image).
+    if mountable.is_empty() {
+        if a_is_embedded {
+            push(
+                &mut result,
+                BootDrive::new(Box::new(make_blank_ram_disk()), DiskSource::RamBlank),
+            );
+        } else {
+            push(
+                &mut result,
+                BootDrive::new(Box::new(make_ram_disk()), DiskSource::RamEmbedded),
+            );
+        }
+    } else {
+        push(&mut result, mountable.remove(0));
+    }
+    // C: onward: remaining mountable, then unformatted internal/USB.
+    for boot in mountable {
+        push(&mut result, boot);
+    }
+    for boot in unformatted {
+        push(&mut result, boot);
+    }
+    result
 }

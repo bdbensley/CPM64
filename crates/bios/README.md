@@ -1,6 +1,6 @@
-# bios — CP/M-64 BIOS / hardware drivers
+# bios — CPM64 BIOS / hardware drivers
 
-Bare-metal hardware drivers for the 64-bit CP/M OS (`cpm64-native`).
+Bare-metal hardware drivers for the 64-bit CP/M OS (`CPM64`).
 Library crate, edition 2021, `no_std` + `alloc`. Standalone crate —
 there is deliberately no workspace root yet; do not add one here.
 
@@ -12,6 +12,14 @@ there is deliberately no workspace root yet; do not add one here.
 | `framebuffer` | Pixel-framebuffer text console (8x8 `font8x8` glyphs) + pure `TextGrid` |
 | `keyboard` | PS/2 keyboard, set-1 scancodes, polling; pure `KeyboardState::translate` |
 | `ata` | ATA PIO disk, LBA28, primary channel (0x1F0–0x1F7) |
+| `usb` | xHCI host controller (polling): BIOS handoff, root/external hub enumeration, HID boot keyboard, BOT mass storage |
+| `usb_pure` | Pure USB protocol logic (descriptors, HID reports, BOT/SCSI, TRBs), host-tested |
+| `ahci` | AHCI SATA disk (polling): BIOS/OS handoff, port probe, IDENTIFY, READ/WRITE DMA EXT LBA48, FLUSH CACHE EXT |
+| `nvme` | NVMe SSD (polling): admin + one I/O queue pair, Identify Controller/Namespace, Read/Write with FUA |
+| `storage_pure` | Pure AHCI/NVMe command structures, IDENTIFY parsing, GPT parse/build (installer), host-tested |
+| `pci` | PCI config-space access (0xCF8/0xCFC), one-scan xHCI/AHCI/NVMe discovery, BAR sizing |
+| `rawdisk` | 512-byte-sector raw disk interface (AHCI/NVMe implement it; kernel adapts USB) |
+| `dma` / `timing` | Bump DMA pool + TSC busy-wait timing shared by the polling DMA drivers |
 
 ## Building / testing
 
@@ -20,7 +28,7 @@ cargo test            # host: exercises TextGrid, keyboard translate, framebuffe
 cargo build --target x86_64-unknown-none   # nightly Rust; bare-metal target
 ```
 
-The hardware modules (`Serial`, `Ps2Keyboard`, `AtaDisk`) only
+The hardware modules (`Serial`, `Ps2Keyboard`, `AtaDisk`, `usb`, `ahci`, `nvme`) only
 *compile* on the host — running them needs real x86 hardware or
 QEMU with port-I/O permission. Do not call them in host tests.
 
