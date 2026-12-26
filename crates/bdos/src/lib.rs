@@ -1,8 +1,9 @@
 //! CP/M 2.2 BDOS (Basic Disk Operating System), native 64-bit Rust.
 //!
 //! The BDOS implements CP/M 2.2 functions 0-37, plus CPM64
-//! extension function 100 (get memory information; see
-//! [`MemoryInfo`]). It works against a
+//! extension functions 100 (memory information), 101 (drive
+//! information, for STAT) and 102 (console colours, for DEVICE).
+//! It works against a
 //! [`cpmfs::CpmFs`] filesystem (backed by any [`cpmfs::Disk`]) and a
 //! [`Console`] trait (implemented by the kernel's dual console).
 //!
@@ -47,6 +48,17 @@ pub trait Console {
     fn char_ready(&mut self) -> bool;
     /// Printer (list device) output.
     fn list_out(&mut self, ch: u8);
+    /// Set console foreground/background colours (0xRRGGBB).
+    /// Returns false if this console cannot do colours.
+    fn set_console_colors(&mut self, _fg: u32, _bg: u32) -> bool {
+        false
+    }
+    /// Current console colours (fg, bg) as 0xRRGGBB.
+    fn console_colors(&mut self) -> (u32, u32) {
+        (0xFFFFFF, 0x000000)
+    }
+    /// Clear the screen, filling with the background colour.
+    fn clear_screen(&mut self) {}
 }
 
 /// What the BDOS asks the caller to do after a dispatch.
@@ -83,6 +95,36 @@ pub const MEMINFO_FLAG_HEAP_FREE_VALID: u64 = 1 << 0;
 /// `MemoryInfo.flags` bit: `free_ram_estimate` is a live figure
 /// from the frame allocator (not merely the allocator total).
 pub const MEMINFO_FLAG_FREE_RAM_VALID: u64 = 1 << 1;
+
+/// BDOS function 101 (CPM64 extension): drive information for STAT.
+/// Caller passes a parameter block: u32 capacity, u8 drive
+/// (0=A..25=Z, 0xFF=current), then fields are filled in. Layout
+/// (little-endian, fixed offsets, versioned like function 100):
+/// 0 u32 size, 4 u32 version, 8 u8 drive, 9 u8 kind code,
+/// 10 u8 logged_in, 11 u8 read_only, 12 u32 block_size,
+/// 16 u64 capacity_bytes, 24 u64 free_bytes, 32 u64 used_bytes,
+/// 40 u32 dir_entries_total, 44 u32 dir_entries_used,
+/// 48 u32 user, 52 u32 reserved. Size 64. A=0/HL=version on
+/// success; A=0xFF/HL=required size on bad capacity, A=0xFE if
+/// the drive is absent.
+pub const FUNC_GET_DRIVE_INFO: u8 = 101;
+pub const DRIVE_INFO_VERSION: u32 = 1;
+pub const DRIVE_INFO_SIZE: u32 = 64;
+
+/// BDOS function 102 (CPM64 extension): console colours for DEVICE.
+/// Parameter block: 0 u32 size, 4 u32 version, 8 u8 op
+/// (0=get, 1=set, 2=reset to white-on-black, 3=clear screen),
+/// 12 u32 fg (0xRRGGBB), 16 u32 bg. On return fg/bg hold the
+/// colours now in effect. Size 32. A=0/HL=version on success,
+/// A=0xFF/HL=required size on bad capacity, A=0xFE if the console
+/// cannot do colours.
+pub const FUNC_CONSOLE_COLORS: u8 = 102;
+pub const CONSOLE_COLORS_VERSION: u32 = 1;
+pub const CONSOLE_COLORS_SIZE: u32 = 32;
+pub const CONSOLE_OP_GET: u8 = 0;
+pub const CONSOLE_OP_SET: u8 = 1;
+pub const CONSOLE_OP_RESET: u8 = 2;
+pub const CONSOLE_OP_CLEAR: u8 = 3;
 
 /// Memory information returned by BDOS function 100
 /// ([`FUNC_GET_MEMORY_INFO`], a CPM64 extension).
@@ -235,6 +277,19 @@ pub enum DriveKind {
 }
 
 impl DriveKind {
+    /// Stable numeric code for BDOS function 101.
+    pub fn code(self) -> u8 {
+        match self {
+            DriveKind::Unknown => 0,
+            DriveKind::Ata => 1,
+            DriveKind::Partition => 2,
+            DriveKind::Ram => 3,
+            DriveKind::Usb => 4,
+            DriveKind::Ahci => 5,
+            DriveKind::Nvme => 6,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             DriveKind::Ata => "ATA disk",
@@ -489,17 +544,26 @@ pub const PROGRAM_ENTRY: u64 = 0x400100;
 pub const DEFAULT_DMA: u64 = PROGRAM_BASE + 0x80;
 /// Hardware page size.
 pub const PAGE_SIZE: u64 = 4096;
-/// Bytes mapped for the program region (zero page + image): 64 KiB.
+/// Bytes mapped for the program region (zero page + image): 1 MiB
+/// (raised from 64 KiB in v0.4.0 so ED and friends have room;
+/// RAM is plentiful and function 100 reports the layout).
 /// The kernel loader maps exactly this much at [`PROGRAM_BASE`].
-pub const PROGRAM_REGION_SIZE: u64 = 64 * 1024;
+pub const PROGRAM_REGION_SIZE: u64 = 1024 * 1024;
 /// Largest flat-binary image the loader accepts: the region minus
 /// the first page (the entry point sits 0x100 into it, and the
-/// loader keeps a page of headroom), 60 KiB.
+/// loader keeps a page of headroom).
 pub const PROGRAM_MAX_IMAGE_SIZE: u64 = PROGRAM_REGION_SIZE - PAGE_SIZE;
-/// Base of the program stack.
-pub const PROGRAM_STACK_BASE: u64 = 0x500000;
+/// Base of the program stack (moved up in v0.4.0, clear of the
+/// 1 MiB program region at 0x400000..0x500000).
+pub const PROGRAM_STACK_BASE: u64 = 0x600000;
 /// Program stack size: 64 KiB.
 pub const PROGRAM_STACK_SIZE: u64 = 64 * 1024;
+/// Program heap (bump allocator in cpm64-sys): top 256 KiB of the
+/// program region, mapped zeroed by the loader on every run.
+/// Programs must keep their image clear of it (images are far
+/// smaller in practice; the loader rejects overlap).
+pub const PROGRAM_HEAP_BASE: u64 = PROGRAM_BASE + PROGRAM_REGION_SIZE - 256 * 1024;
+pub const PROGRAM_HEAP_SIZE: u64 = 256 * 1024;
 
 impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
     /// Single-disk constructor (legacy): the filesystem becomes A:.
@@ -1288,6 +1352,110 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         (0, MEMORY_INFO_VERSION)
     }
 
+
+    fn read_block_u32(&self, addr: u64, off: u64) -> u32 {
+        let mut b = [0u8; 4];
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.ptr(addr + off), b.as_mut_ptr(), 4);
+        }
+        u32::from_le_bytes(b)
+    }
+
+    fn write_block(&self, addr: u64, bytes: &[u8]) {
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.ptr(addr), bytes.len());
+        }
+    }
+
+    /// Function 101: drive information (see FUNC_GET_DRIVE_INFO).
+    pub fn get_drive_info(&mut self, addr: u64) -> (u8, u32) {
+        if addr == 0 {
+            return (0xFF, DRIVE_INFO_SIZE);
+        }
+        let capacity = self.read_block_u32(addr, 0);
+        if capacity < DRIVE_INFO_SIZE {
+            if capacity >= 4 {
+                self.write_block(addr, &DRIVE_INFO_SIZE.to_le_bytes());
+            }
+            return (0xFF, DRIVE_INFO_SIZE);
+        }
+        let drive_byte = unsafe { *self.ptr(addr + 8) };
+        let drive = if drive_byte == 0xFF {
+            self.current_disk
+        } else {
+            drive_byte
+        };
+        if !self.drive_present(drive) {
+            return (0xFE, DRIVE_INFO_VERSION);
+        }
+        let _ = self.login_drive(drive);
+        let slot = self.drives[drive as usize].as_mut().unwrap();
+        let block_size = cpmfs::BLOCK_SIZE as u64;
+        let capacity_bytes = cpmfs::usable_blocks() * block_size;
+        let free_bytes = slot.fs.free_blocks() * block_size;
+        let dir_used = slot.fs.list_dir().map(|e| e.len() as u32).unwrap_or(0);
+        let mut b = [0u8; DRIVE_INFO_SIZE as usize];
+        b[0..4].copy_from_slice(&DRIVE_INFO_SIZE.to_le_bytes());
+        b[4..8].copy_from_slice(&DRIVE_INFO_VERSION.to_le_bytes());
+        b[8] = drive;
+        b[9] = slot.kind.code();
+        b[10] = slot.is_logged_in() as u8;
+        b[11] = slot.is_read_only() as u8;
+        b[12..16].copy_from_slice(&(block_size as u32).to_le_bytes());
+        b[16..24].copy_from_slice(&capacity_bytes.to_le_bytes());
+        b[24..32].copy_from_slice(&free_bytes.to_le_bytes());
+        b[32..40].copy_from_slice(&(capacity_bytes - free_bytes).to_le_bytes());
+        b[40..44].copy_from_slice(&(cpmfs::DIR_ENTRIES as u32).to_le_bytes());
+        b[44..48].copy_from_slice(&dir_used.to_le_bytes());
+        b[48..52].copy_from_slice(&(self.user as u32).to_le_bytes());
+        self.write_block(addr, &b);
+        (0, DRIVE_INFO_VERSION)
+    }
+
+    /// Function 102: console colours (see FUNC_CONSOLE_COLORS).
+    pub fn console_colors(&mut self, addr: u64) -> (u8, u32) {
+        if addr == 0 {
+            return (0xFF, CONSOLE_COLORS_SIZE);
+        }
+        let capacity = self.read_block_u32(addr, 0);
+        if capacity < CONSOLE_COLORS_SIZE {
+            if capacity >= 4 {
+                self.write_block(addr, &CONSOLE_COLORS_SIZE.to_le_bytes());
+            }
+            return (0xFF, CONSOLE_COLORS_SIZE);
+        }
+        let op = unsafe { *self.ptr(addr + 8) };
+        let mut ok = true;
+        match op {
+            CONSOLE_OP_GET => {}
+            CONSOLE_OP_SET => {
+                let fg = self.read_block_u32(addr, 12) & 0xFF_FFFF;
+                let bg = self.read_block_u32(addr, 16) & 0xFF_FFFF;
+                ok = self.console.set_console_colors(fg, bg);
+            }
+            CONSOLE_OP_RESET => {
+                ok = self.console.set_console_colors(0xFFFFFF, 0x000000);
+            }
+            CONSOLE_OP_CLEAR => {
+                self.console.clear_screen();
+            }
+            _ => return (0xFD, CONSOLE_COLORS_VERSION),
+        }
+        let (fg, bg) = self.console.console_colors();
+        let mut b = [0u8; CONSOLE_COLORS_SIZE as usize];
+        b[0..4].copy_from_slice(&CONSOLE_COLORS_SIZE.to_le_bytes());
+        b[4..8].copy_from_slice(&CONSOLE_COLORS_VERSION.to_le_bytes());
+        b[8] = op;
+        b[12..16].copy_from_slice(&fg.to_le_bytes());
+        b[16..20].copy_from_slice(&bg.to_le_bytes());
+        self.write_block(addr, &b);
+        if ok {
+            (0, CONSOLE_COLORS_VERSION)
+        } else {
+            (0xFE, CONSOLE_COLORS_VERSION)
+        }
+    }
+
     // ----- dispatch -----
 
     /// Dispatch a BDOS call. `func` is the CP/M function number (C
@@ -1358,6 +1526,14 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
             }
             FUNC_GET_MEMORY_INFO => {
                 let (a, hl) = self.get_memory_info(arg);
+                BdosResult::ok_hl(a, hl)
+            }
+            FUNC_GET_DRIVE_INFO => {
+                let (a, hl) = self.get_drive_info(arg);
+                BdosResult::ok_hl(a, hl)
+            }
+            FUNC_CONSOLE_COLORS => {
+                let (a, hl) = self.console_colors(arg);
                 BdosResult::ok_hl(a, hl)
             }
             _ => BdosResult::ok(0), // functions 38/40 unimplemented
@@ -1497,10 +1673,10 @@ mod tests {
         assert_eq!(u64_at(48), 0x400000);
         assert_eq!(u64_at(56), 0x400100);
         assert_eq!(u64_at(64), PROGRAM_MAX_IMAGE_SIZE);
-        assert_eq!(u64_at(72), 64 * 1024);
-        assert_eq!(u64_at(80), 0x500000);
+        assert_eq!(u64_at(72), 1024 * 1024);
+        assert_eq!(u64_at(80), 0x600000);
         assert_eq!(u64_at(88), 64 * 1024);
-        assert_eq!(u64_at(96), 0x510000);
+        assert_eq!(u64_at(96), 0x610000);
         assert_eq!(u64_at(104), 4096);
         assert_eq!(u64_at(112), 0x400080);
         assert_eq!(u64_at(120), 0b11);
@@ -1966,5 +2142,49 @@ mod tests {
         // Make twice -> second fails.
         assert_eq!(bdos.dispatch(22, 0x100).a, 0);
         assert_eq!(bdos.dispatch(22, 0x100).a, 0xFF);
+    }
+
+    #[test]
+    fn drive_info_fn101() {
+        let (mut disk, mut console, mut mem) = make_bdos();
+        let fs = setup(&mut disk);
+        let base = mem.as_ptr() as u64;
+        let mut bdos = Bdos::new(fs, &mut console, base);
+        mem[0x2000..0x2004].copy_from_slice(&DRIVE_INFO_SIZE.to_le_bytes());
+        mem[0x2008] = 0xFF; // current drive
+        let r = bdos.dispatch(FUNC_GET_DRIVE_INFO, 0x2000);
+        assert_eq!(r.a, 0);
+        let u64_at = |o: usize| u64::from_le_bytes(mem[0x2000 + o..0x2000 + o + 8].try_into().unwrap());
+        assert_eq!(mem[0x2008], 0); // drive A
+        assert!(u64_at(16) > 7 * 1024 * 1024); // capacity ~8MiB
+        assert_eq!(u64_at(24) + u64_at(32), u64_at(16)); // free+used
+        // Absent drive Z:
+        mem[0x2000..0x2004].copy_from_slice(&DRIVE_INFO_SIZE.to_le_bytes());
+        mem[0x2008] = 25;
+        assert_eq!(bdos.dispatch(FUNC_GET_DRIVE_INFO, 0x2000).a, 0xFE);
+        // Too-small buffer reports required size.
+        mem[0x2000..0x2004].copy_from_slice(&8u32.to_le_bytes());
+        let r = bdos.dispatch(FUNC_GET_DRIVE_INFO, 0x2000);
+        assert_eq!(r.a, 0xFF);
+        assert_eq!(r.hl, DRIVE_INFO_SIZE);
+    }
+
+    #[test]
+    fn console_colors_fn102() {
+        let (mut disk, mut console, mut mem) = make_bdos();
+        let fs = setup(&mut disk);
+        let base = mem.as_ptr() as u64;
+        let mut bdos = Bdos::new(fs, &mut console, base);
+        // TestConsole uses trait defaults: set fails (0xFE), get works.
+        mem[0x2000..0x2004].copy_from_slice(&CONSOLE_COLORS_SIZE.to_le_bytes());
+        mem[0x2008] = CONSOLE_OP_GET;
+        let r = bdos.dispatch(FUNC_CONSOLE_COLORS, 0x2000);
+        assert_eq!(r.a, 0);
+        let fg = u32::from_le_bytes(mem[0x200C..0x2010].try_into().unwrap());
+        assert_eq!(fg, 0xFFFFFF);
+        mem[0x2000..0x2004].copy_from_slice(&CONSOLE_COLORS_SIZE.to_le_bytes());
+        mem[0x2008] = CONSOLE_OP_SET;
+        mem[0x200C..0x2010].copy_from_slice(&0x00AA00u32.to_le_bytes());
+        assert_eq!(bdos.dispatch(FUNC_CONSOLE_COLORS, 0x2000).a, 0xFE);
     }
 }

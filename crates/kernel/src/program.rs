@@ -3,7 +3,7 @@
 //! A program is a flat binary linked at [`PROGRAM_ENTRY`] (0x400100).
 //! The region 0x400000..0x400100 is the "zero page" (command tail at
 //! 0x400080, the default DMA), like CP/M's page 0. The program gets a
-//! fresh stack mapped at 0x500000..0x510000.
+//! fresh stack mapped at 0x600000..0x610000.
 //!
 //! The kernel jumps to the program with RBX = the BDOS entry address
 //! and RSP = the top of the program stack (with the exit stub's
@@ -20,8 +20,9 @@
 
 use crate::memory::BootFrameAllocator;
 use bdos::{
-    PROGRAM_BASE, PROGRAM_ENTRY, PROGRAM_MAX_IMAGE_SIZE, PROGRAM_REGION_SIZE,
-    PROGRAM_STACK_BASE, PROGRAM_STACK_SIZE,
+    PROGRAM_BASE, PROGRAM_ENTRY, PROGRAM_HEAP_BASE, PROGRAM_HEAP_SIZE,
+    PROGRAM_MAX_IMAGE_SIZE, PROGRAM_REGION_SIZE, PROGRAM_STACK_BASE,
+    PROGRAM_STACK_SIZE,
 };
 use ccp::ProgramError;
 use core::sync::atomic::AtomicU64;
@@ -33,12 +34,12 @@ use x86_64::{
     VirtAddr,
 };
 
-/// Program stack pages (64 KiB at 0x500000, RSP starts at the top).
+/// Program stack pages (64 KiB at 0x600000, RSP starts at the top).
 /// The layout constants themselves live in the bdos crate so BDOS
 /// function 100 reports exactly what the loader maps.
 pub const PROGRAM_STACK_PAGES: usize = (PROGRAM_STACK_SIZE / 4096) as usize;
 pub const PROGRAM_STACK_TOP: u64 = PROGRAM_STACK_BASE + PROGRAM_STACK_SIZE;
-/// Pages mapped for the program region (zero page + image): 16.
+/// Pages mapped for the program region (zero page + image): 256 (1 MiB).
 pub const PROGRAM_MAX_PAGES: usize = (PROGRAM_REGION_SIZE / 4096) as usize;
 
 /// Saved kernel stack pointer (points at the callee-saved registers
@@ -116,7 +117,9 @@ pub fn run_program(
     args: &str,
     bdos_entry: u64,
 ) -> Result<(), ProgramError> {
-    if image.len() as u64 > PROGRAM_MAX_IMAGE_SIZE {
+    if image.len() as u64 > PROGRAM_MAX_IMAGE_SIZE
+        || PROGRAM_ENTRY + image.len() as u64 > PROGRAM_HEAP_BASE
+    {
         return Err(ProgramError::LoadFailed);
     }
     // Unmap any previous program (so the addresses are free). The
@@ -158,6 +161,16 @@ pub fn run_program(
     unsafe {
         core::ptr::copy_nonoverlapping(image.as_ptr(), PROGRAM_ENTRY as *mut u8, image.len());
     }
+    // Program heap (top of region, zeroed): cpm64-sys bump allocator.
+    map_and_copy(
+        mapper,
+        frame_allocator,
+        phys_mem_offset,
+        PROGRAM_HEAP_BASE,
+        (PROGRAM_HEAP_SIZE / 4096) as usize,
+        &[],
+    )
+    .map_err(|_| ProgramError::LoadFailed)?;
     // Program stack.
     map_and_copy(
         mapper,

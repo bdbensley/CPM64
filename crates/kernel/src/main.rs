@@ -281,9 +281,27 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         );
     });
 
+    // ---- DEVICE.CFG: apply saved console colours, if present ----
+    // Plain-text config on A: (see DEVICE). Forgiving parse:
+    // unknown lines are ignored; colours apply before the banner.
+    bdos_lock(|bdos| {
+        let mut buf = [0u8; 2048];
+        let read = match bdos.drives[0].as_mut() {
+            Some(drive) => drive.fs.read("DEVICE.CFG", 0, &mut buf).ok(),
+            None => None,
+        };
+        if let Some(n) = read {
+            if n > 0 {
+                let text = alloc::string::String::from_utf8_lossy(&buf[..n]);
+                let cfg = cpm64_util::parse_device_cfg(&text);
+                bdos.console.set_console_colors(cfg.fg, cfg.bg);
+            }
+        }
+    });
+
     // ---- Banner (via the BDOS) ----
     let banner = alloc::format!(
-        "\r\nCPM64 v{} -- native 64-bit CP/M\r\nIn tribute to Gary Kildall (1942-1994), creator of CP/M.\r\n(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, USB to rescan USB, INSTALL to install on an internal disk, HELLO to run the demo.\r\n",
+        "\r\nCPM64 v{} -- native 64-bit CP/M\r\nIn tribute to Gary Kildall (1942-1994), creator of CP/M.\r\n(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, USB to rescan USB, INSTALL to install on an internal disk. Transients: PIP STAT DUMP ED DEVICE HELLO MEMINFO.\r\n",
         bdos::OS_VERSION
     );
     bdos_lock(|bdos| {

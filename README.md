@@ -2,7 +2,21 @@
 
 By Brett Bensley and Mark Bensley.
 
-Version **0.3.6**. New in this release: absent-COM1 detection — most modern laptops have no serial port, reads float to 0xFF, and the console's serial-first check entered a blocking receive that starved both USB and PS/2 keyboards (real Dell, v0.3.5: everything enumerated, nothing typed; QEMU has a real COM1 and hid it). The UART is now probed via its scratch register, ignored when absent, keyboards poll before serial, and the boot log prints COM1 present/absent. Version 0.3.5: USB keyboard input fixed on real hardware — the interrupt-IN report TRB is now queued only after SET_CONFIGURATION/SET_PROTOCOL (queueing it earlier let the device STALL the unconfigured endpoint, halting it in the xHC: enumerated and "ready" but never typed on a real Dell; QEMU NAKs instead), periodic endpoints carry Max ESIT Payload, error completions recover via Reset Endpoint + Set TR Dequeue + clear-halt, boot log prints keyboard endpoint/interval/protocol diagnostics, and the PS/2 controller is now initialised (port enable, translation, scanning) for internal laptop keyboards. Version 0.3.4: a tribute to Gary Kildall on the start screen, in this README, and in the on-disk README.TXT (see [Tribute](#tribute)). Version 0.3.3: USB enumeration powers every root port and waits for attach before scanning (after HCRST, Intel PCH ports come up unpowered, so v0.3.2 saw no connected devices on a real Dell), reset debounce + retry, and per-port boot diagnostics (legacy handoff outcome, USB2/USB3 port protocol map, CCS/PP port bitmaps, connected-port PORTSC, enumeration failure stage). Version 0.3.2 sized the xHCI DMA pool from controller capabilities (real controllers can demand up to 1023 scratchpad pages; the old fixed 256 KiB pool failed init with OutOfMemory on real hardware), capped enabled slots at 32, and printed slots/ports/scratchpads/DMA pool diagnostics. Version 0.3.1 added **BDOS function 100, get
+Version **0.4.0**. New in this release: the **transient commands**
+— `PIP`, `STAT`, `DUMP`, `ED`, and `DEVICE` seeded on the disk
+(see [Transient commands](#transient-commands)) — plus BDOS
+extensions 101 (drive information) and 102 (console colours),
+console foreground/background colours persisted in a plain-text
+`A:DEVICE.CFG`, a 1 MiB program region (was 64 KiB) with a
+256 KiB program heap, and `cpm64-sys` Phase-0 helpers (command
+tail, search/rename/size/user wrappers, whole-file read/write).
+`ED` is included for fun and history. An assembler (`ASM`) is
+deliberately **deferred to other developers** for the processors
+they need to work on; CPM64 provides the system, BDOS, and
+program format, and the Rust cross-build is the toolchain.
+Hardware status, honestly: v0.3.6 is hardware-proven (below);
+v0.4.0 awaits Brett's test on the Dell. Version 0.3.6:
+absent-COM1 detection — most modern laptops have no serial port, reads float to 0xFF, and the console's serial-first check entered a blocking receive that starved both USB and PS/2 keyboards (real Dell, v0.3.5: everything enumerated, nothing typed; QEMU has a real COM1 and hid it). The UART is now probed via its scratch register, ignored when absent, keyboards poll before serial, and the boot log prints COM1 present/absent. Version 0.3.5: USB keyboard input fixed on real hardware — the interrupt-IN report TRB is now queued only after SET_CONFIGURATION/SET_PROTOCOL (queueing it earlier let the device STALL the unconfigured endpoint, halting it in the xHC: enumerated and "ready" but never typed on a real Dell; QEMU NAKs instead), periodic endpoints carry Max ESIT Payload, error completions recover via Reset Endpoint + Set TR Dequeue + clear-halt, boot log prints keyboard endpoint/interval/protocol diagnostics, and the PS/2 controller is now initialised (port enable, translation, scanning) for internal laptop keyboards. Version 0.3.4: a tribute to Gary Kildall on the start screen, in this README, and in the on-disk README.TXT (see [Tribute](#tribute)). Version 0.3.3: USB enumeration powers every root port and waits for attach before scanning (after HCRST, Intel PCH ports come up unpowered, so v0.3.2 saw no connected devices on a real Dell), reset debounce + retry, and per-port boot diagnostics (legacy handoff outcome, USB2/USB3 port protocol map, CCS/PP port bitmaps, connected-port PORTSC, enumeration failure stage). Version 0.3.2 sized the xHCI DMA pool from controller capabilities (real controllers can demand up to 1023 scratchpad pages; the old fixed 256 KiB pool failed init with OutOfMemory on real hardware), capped enabled slots at 32, and printed slots/ports/scratchpads/DMA pool diagnostics. Version 0.3.1 added **BDOS function 100, get
 memory information** — a CPM64 extension (see
 [BDOS-entry ABI](#bdos-entry-abi-for-programs)) reporting total,
 allocator-pool and free RAM, kernel heap size/free, and the
@@ -37,7 +51,7 @@ ever point `INSTALL` at a disk you are willing to erase.
 
 A bootable x86-64 operating system that **is** CP/M, rewritten for
 64-bit. No emulation: the CCP (command processor), BDOS (file and
-console API, CP/M 2.2 functions 0–37 plus CPM64 extension 100) and BIOS (hardware drivers) are
+console API, CP/M 2.2 functions 0–37 plus CPM64 extensions 100–102) and BIOS (hardware drivers) are
 all native Rust running on the bare metal. Programs are native 64-bit
 flat binaries that call the BDOS the CP/M way.
 
@@ -76,14 +90,63 @@ flat binaries that call the BDOS the CP/M way.
 | `crates/kernel` | The bootable kernel (`no_std`, `no_main`, `x86_64-unknown-none`). Entry via the `bootloader` crate, panic handler, frame allocator + heap, dual console, USB + internal-storage initialisation (xHCI/AHCI/NVMe MMIO mapping + DMA pools, one PCI scan), drive-table population (ATA + AHCI/NVMe + USB probing, RAM-disk fallbacks), the in-OS installer (`INSTALL`), global BDOS, BDOS entry, program loader and context switch, CCP loop. |
 | `crates/cpmfs` | CP/M filesystem (`no_std` + `alloc`, host-testable). `Disk` trait, `RamDisk`, `CpmFs` (format/mount/list/create/read/write/delete/rename), 32-byte directory entries, extents, 128-byte records. |
 | `crates/bios` | Hardware drivers (`no_std` + `alloc`). Serial COM1 (`uart_16550`), framebuffer text console (`font8x8`, host-testable `TextGrid`), PS/2 keyboard (set-1 scancodes, shift/caps), ATA PIO LBA28 disk, USB (PCI discovery, xHCI host controller polling with root-hub + external-hub enumeration, HID boot keyboard, bulk-only mass storage), AHCI SATA (polling, DMA EXT LBA48), and NVMe (polling, admin + one I/O queue pair). The pure protocol logic (`usb_pure`, `storage_pure`: descriptors, HID reports, BOT/SCSI packets, TRBs, AHCI/NVMe command structures, GPT parse/build) is host-tested. |
-| `crates/bdos` | CP/M 2.2 BDOS functions 0–37 plus CPM64 extension function 100 (get memory information) (`no_std` + `alloc`, host-testable). FCB handling, console I/O, file open/close/search/read/write/make/delete/rename, random access, DMA, user number, and a 26-entry drive table (A:-Z:) with login/read-only vectors and reset-drive semantics. Works on any `Disk` via the `cpmfs` trait. |
+| `crates/bdos` | CP/M 2.2 BDOS functions 0–37 plus CPM64 extensions 100 (memory), 101 (drive info), 102 (console colours) (`no_std` + `alloc`, host-testable). FCB handling, console I/O, file open/close/search/read/write/make/delete/rename, random access, DMA, user number, and a 26-entry drive table (A:-Z:) with login/read-only vectors and reset-drive semantics. Works on any `Disk` via the `cpmfs` trait. |
 | `crates/ccp` | Console Command Processor (`no_std` + `alloc`, host-testable). Prompt `A>`, built-ins DIR/ERA/REN/TYPE/SAVE/USER/DRIVES/FORMAT/USB/INSTALL, validated drive switching (`B:`), drive-prefixed file arguments, BYE, and program running. Generic over a `System` trait the kernel implements on top of the BDOS. |
-| `crates/cpm64-sys` | User library for native programs (`no_std`). `_start` (captures RBX), `bdos()` call wrapper, `print_str`/`print_char`/`read_char`/`read_line`, FCB file helpers (including per-drive FCBs), drive select/login-vector/reset helpers, `exit`. |
+| `crates/cpm64-sys` | User library for native programs (`no_std` + bump-allocator heap). `_start` (captures RBX), `bdos()` wrapper, `args()` command tail, console/FCB/search/rename/size/user wrappers, whole-file read/write, drive-info (101) and console-colour (102) wrappers, banner helper, `exit`. |
+| `crates/cpm64-util` | Pure, host-testable helpers shared by transients and kernel: filespec/PIP/DEVICE/ED parsers, colour palette, `DEVICE.CFG` format/parse/rewrite, ED line buffer, DUMP formatting. |
+| `crates/pip` `stat` `dump` `ed` `device` | Transient commands, seeded on the disk as PIP/STAT/DUMP/ED/DEVICE. |
 | `crates/hello` | Demo native program. Prints `Hello from native CP/M!` via BDOS function 9 and exits via function 0. Built as a flat binary. |
 | `crates/meminfo` | Demo native program. Calls BDOS function 100 via `cpm64-sys` and prints the memory information. Built as a flat binary, seeded on the disk as `MEMINFO`. |
 | `crates/runner` | Host tool. Builds the UEFI disk image from the kernel (bootloader crate) and launches QEMU. |
-| `tools/mkdisk` | Host tool. Builds an 8 MiB CP/M disk image (`disk/cpm.img`) with the seed files (HELLO.TXT, README.TXT, HELLO). |
+| `tools/mkdisk` | Host tool. Builds an 8 MiB CP/M disk image (`disk/cpm.img`) with seed files and every transient binary passed to it. |
 | `tools/mkinstall` | Host tool. Builds the single install image (`disk/install.img`): the UEFI boot image plus the CP/M filesystem at a fixed LBA offset, with the GPT extended and the backup GPT relocated. |
+
+## Transient commands
+
+Seeded on the disk; every one prints the Gary Kildall tribute and
+authorship in its banner/help (`HELP` or `?` as the argument).
+
+| Command | What it does | Examples |
+|---|---|---|
+| `PIP` | Copy files (Peripheral Interchange Program). Wildcards, drive prefixes, `CON:`/`LST:`/`NUL:` devices, binary-safe by default; `[T]` text mode stops at ^Z, `[V]` verifies after write. | `PIP B:=A:*.TXT` · `PIP CON:=README.TXT` · `PIP ALL.TXT=A.TXT,B.TXT` · `PIP NOTES.TXT=CON:` |
+| `STAT` | Drive free/used space and file sizes (BDOS 101). | `STAT` · `STAT B:` · `STAT *.TXT` |
+| `DUMP` | Hex dump a file. | `DUMP HELLO.TXT` |
+| `ED` | Classic line editor, for fun and history. Create/edit text on-machine; keeps a `.BAK`. Commands: `#T` type all, `nT`, `nL`/`-nL` move, bare number go to line, `I` insert (^Z line ends), `nK` kill, `Ftext` find, `S/old/new/` substitute, `E` save+exit, `Q` quit, `H` help. | `ED NOTES.TXT` |
+| `DEVICE` | Show/set devices (the CP/M 3 name — no MS-DOS nod). Lists console/keyboard/LST/CON/NUL and drives; sets console font/background colours from a named palette and persists them. | `DEVICE` · `DEVICE CONSOLE COLOR=GREEN ON BLACK` · `DEVICE CONSOLE COLOR=AMBER` · `DEVICE CONSOLE RESET` |
+
+Colours: BLACK BLUE GREEN CYAN RED MAGENTA BROWN WHITE GRAY
+BRIGHTBLUE BRIGHTGREEN BRIGHTCYAN BRIGHTRED BRIGHTMAGENTA YELLOW
+BRIGHTWHITE AMBER PHOSPHOR. A colour change recolours the whole
+screen at once and clears with the new background.
+
+### DEVICE.CFG
+
+`DEVICE` persists colours in **`A:DEVICE.CFG`** — plain text,
+easy to read, understand, and edit (ED can edit it on-machine);
+applied at boot before the banner. `#` lines are comments,
+settings are simple `KEY=VALUE` lines, defaults are documented
+in the file itself, and the parser is forgiving: case and spaces
+do not matter, unknown lines are ignored with a warning (shown
+by `DEVICE`), never a failure. When `DEVICE` rewrites the file
+it preserves your comments and other lines, changing only the
+colour values in place. `DEVICE CONSOLE RESET` removes it.
+
+```
+# CPM64 device configuration
+# Written by DEVICE; edit freely with ED, then reboot.
+# Lines starting with # are comments. Settings look like:
+#   KEY=VALUE
+# Unknown lines are ignored (DEVICE warns, nothing breaks).
+#
+# Console colours. Names: BLACK BLUE GREEN CYAN RED MAGENTA
+# BROWN WHITE GRAY BRIGHTBLUE BRIGHTGREEN BRIGHTCYAN
+# BRIGHTRED BRIGHTMAGENTA YELLOW BRIGHTWHITE AMBER PHOSPHOR
+# Defaults if a line is missing: FOREGROUND=BRIGHTWHITE,
+# BACKGROUND=BLACK (white on black).
+CONSOLE.FOREGROUND=GREEN
+CONSOLE.BACKGROUND=BLACK
+```
+
 
 ## On-disk format (CP/M filesystem)
 
@@ -107,13 +170,13 @@ rustup component add --toolchain nightly llvm-tools-preview rust-src
 rustup target add --toolchain nightly x86_64-unknown-none
 ```
 
-Build everything (hello program → disk image → kernel → UEFI image):
+Build everything (transient programs → disk image → kernel → UEFI image):
 
 ```sh
 ./build.sh
 ```
 
-This produces `disk/hello.bin`, `disk/cpm.img` (8 MiB CP/M disk),
+This produces `disk/*.bin` transients, `disk/cpm.img` (8 MiB CP/M disk),
 `disk/boot.img` (UEFI boot image) and `disk/install.img` (single
 install image — boot image + CP/M disk in one GPT disk, see
 [Install on real hardware](#install-on-real-hardware)).
@@ -463,7 +526,7 @@ The `cpm64-sys` API: `print_str`, `print_char`, `read_char`,
 `CPM64_VERSION` (native OS version), `get_current_disk`,
 `select_disk`, `get_login_vector`, `get_readonly_vector`,
 `write_protect_current_disk`, `reset_drives`, `reset_disk_system`,
-`get_memory_info` (function 100, below),
+`get_memory_info` (100), `get_drive_info` (101), console-colour wrappers (102), `args()`, `search_first`/`search_next`, `read_file`/`write_file`,
 and the `Fcb` type (`new` / `new_on_drive` / `set_drive`, plus
 `open`/`close`/`make`/`delete`/`read_seq`/`write_seq`/
 `read_random`/`write_random`/`set_random_record`), plus `exit`.
@@ -477,7 +540,7 @@ The kernel jumps to the program entry (`0x400100`) with:
 
 * **RBX** = address of the BDOS entry:
   `extern "C" fn bdos_entry(func: u64, arg1: u64, arg2: u64) -> u64`
-* **RSP** = top of a fresh 64 KiB stack (mapped at `0x500000..0x510000`),
+* **RSP** = top of a fresh 64 KiB stack (mapped at `0x600000..0x610000`),
   with the kernel's exit stub address pushed (so a bare `ret` returns
   to the kernel).
 
@@ -493,7 +556,9 @@ Program memory layout:
 | `0x400000..0x400100` | Zero page (like CP/M page 0). Command tail at `0x400080`: `[len, chars...]` (the default DMA). |
 | `0x400100` | Program entry (flat binary linked here). |
 | `0x400080` | Default DMA (program base + `0x80`). |
-| `0x500000..0x510000` | Program stack (64 KiB), RSP starts at `0x510000`. |
+| `0x400100..0x4C0000` | Program image (loader rejects overlap with the heap). |
+| `0x4C0000..0x500000` | Program heap (256 KiB, bump allocator in `cpm64-sys`, zeroed each run). |
+| `0x600000..0x610000` | Program stack (64 KiB), RSP starts at `0x610000`. |
 
 BDOS function 0 (system reset) returns to the CCP. A bare `ret`
 from the program also returns to the CCP (via the exit stub).
@@ -522,22 +587,38 @@ offsets will not move:
 | 40 | u64 | `kernel_heap_free` — live figure at call time |
 | 48 | u64 | `program_base` (0x400000) |
 | 56 | u64 | `program_entry` (0x400100) |
-| 64 | u64 | `program_max_image_size` — largest flat binary the loader accepts (60 KiB) |
-| 72 | u64 | `program_region_size` — bytes mapped for zero page + image (64 KiB) |
-| 80 | u64 | `stack_base` (0x500000) |
+| 64 | u64 | `program_max_image_size` — largest flat binary the loader accepts (1 MiB − 4 KiB) |
+| 72 | u64 | `program_region_size` — bytes mapped for zero page + image (1 MiB) |
+| 80 | u64 | `stack_base` (0x600000) |
 | 88 | u64 | `stack_size` (64 KiB) |
-| 96 | u64 | `stack_top` (0x510000, initial RSP) |
+| 96 | u64 | `stack_top` (0x610000, initial RSP) |
 | 104 | u64 | `page_size` (4096) |
 | 112 | u64 | `default_dma` (0x400080) |
 | 120 | u64 | `flags` — bit 0: heap-free is live; bit 1: free-RAM estimate is live |
 
-Note the program limits this exposes: the loader still accepts at
-most a 60 KiB image in a 64 KiB region with a 64 KiB stack,
-however much RAM the machine has. Raising that cap is a separate
-future change; function 100 exists so programs can ask instead
-of assuming. In Rust, `cpm64_sys::get_memory_info()` wraps the
+The program region was raised to 1 MiB in v0.4.0 (stack moved to
+0x600000, heap at the region's top 256 KiB); function 100 exists
+so programs can ask instead of assuming any of this. In Rust, `cpm64_sys::get_memory_info()` wraps the
 call and returns a typed `MemoryInfo`. Type `MEMINFO` at the
 prompt to see it on your machine.
+
+### BDOS functions 101/102: drive info, console colours (CPM64 extensions)
+
+Same versioned parameter-block handshake as function 100
+(capacity in the first `u32`; A=0/HL=version on success,
+A=0xFF/HL=required size on a too-small buffer).
+
+* **101 get drive info** (64-byte block): drive byte in at
+  offset 8 (0=A..25=Z, 0xFF=current); out: kind code, logged-in,
+  read-only, block size, capacity/free/used bytes, directory
+  entries total/used, user number. A=0xFE if the drive is absent.
+  `cpm64_sys::get_drive_info()`. STAT is built on it.
+* **102 console colours** (32-byte block): op at offset 8
+  (0=get, 1=set, 2=reset white-on-black, 3=clear screen),
+  fg/bg `0xRRGGBB` at offsets 12/16, colours in effect returned
+  there. A=0xFE if the console cannot do colours.
+  `cpm64_sys::get/set/reset_console_colors()`, `clear_screen()`.
+  DEVICE is built on it.
 
 ## Boot path
 
@@ -609,7 +690,7 @@ RAM disks do not.
 Sticks plugged in after boot are picked up by the CCP `USB`
 command (rescan) and take the next free letters.
 
-## Known limitations (v0.3)
+## Known limitations (v0.4)
 
 * **Ring 0 only.** Everything (kernel, CCP, programs) runs in ring 0
   with no privilege separation or memory protection — authentic to
@@ -633,8 +714,10 @@ command (rescan) and take the next free letters.
 * **RAM disk volatility.** RAM drives (the A:/B: fallbacks when
   no ATA/internal/USB filesystem probes clean) lose all changes
   on reboot; ATA, internal, and USB drives persist.
-* **Program size limit.** Programs are limited to 64 KiB of code
-  (16 pages); larger programs fail to load.
+* **Program size limit.** Images must fit below the heap
+  (entry 0x400100, heap top-of-region at 0x4C0000); larger
+  programs fail to load. Heap is a 256 KiB bump allocator
+  (no free; resets each run).
 * **Program frames are leaked.** The bump frame allocator has no
   free; a program's frames are not returned when it exits (the
   *mappings* are removed so the addresses can be reused). With 128 MiB
@@ -644,13 +727,21 @@ command (rescan) and take the next free letters.
 * **BDOS functions 38/40** are unimplemented (return 0); the
   allocation-vector and disk-parameter-block address functions
   (27/31) return 0 in the native ABI (per-drive details are
-  available through the CCP's DRIVES command instead). The
+  available through BDOS function 101 / STAT instead). The
   login vector (24), read-only vector (29), write-protect (28),
   and reset-drives (37) functions are fully implemented over the
   26-drive table.
 * **No FAT support.** The disk is CP/M filesystem only.
 
 ## Roadmap
+
+* Transient commands — **done in v0.4.0**: PIP, STAT, DUMP, ED
+  (for fun and history), DEVICE with console colours.
+* **ASM: deliberately deferred to other developers**, for the
+  processors they need to work on. CPM64 provides the system,
+  BDOS, and program format; the Rust cross-build is the
+  toolchain. (DDT remains an open question for later.)
+* SUBMIT batch files (CCP command queue) — next transient work.
 
 * Ring 3 + real syscalls (user/supervisor separation).
 * IDT and interrupts (timer, keyboard IRQ, ATA IRQ).

@@ -12,6 +12,7 @@
 //! A program crate looks like:
 //! ```ignore
 //! #![no_std]
+
 //! #![no_main]
 //! use cpm64_sys::*;
 //!
@@ -26,6 +27,8 @@
 //! call it; the linker resolves it from the program crate.
 
 #![no_std]
+
+extern crate alloc;
 
 use core::arch::asm;
 
@@ -420,6 +423,403 @@ impl Fcb {
         b[35] = ((record >> 16) & 0xFF) as u8;
     }
 }
+
+// ---------------------------------------------------------------------
+// Phase 0 (v0.4.0): command tail, wrappers, drive/console extensions
+// ---------------------------------------------------------------------
+
+/// Command tail address (zero page + 0x80, the default DMA).
+pub const COMMAND_TAIL_ADDR: u64 = 0x400080;
+
+/// The command tail the CCP passed (everything after the program
+/// name), copied into `buf`. Returns the byte count. Classic CP/M
+/// put this at 0x80; CPM64 keeps it at 0x400080.
+pub fn args(buf: &mut [u8]) -> usize {
+    let len = unsafe { core::ptr::read(COMMAND_TAIL_ADDR as *const u8) } as usize;
+    let n = len.min(127).min(buf.len());
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (COMMAND_TAIL_ADDR + 1) as *const u8,
+            buf.as_mut_ptr(),
+            n,
+        );
+    }
+    n
+}
+
+/// Print a banner: `NAME vX.Y.Z - description`, tribute, authors.
+/// Every transient calls this from its help (and DEVICE/ED at start).
+pub fn print_banner(name: &str, description: &str) {
+    print_str(name);
+    print_str(" v");
+    print_str(CPM64_VERSION);
+    print_str(" - ");
+    print_str(description);
+    print_str("\r\n");
+    print_str(cpm64_util::TRIBUTE);
+    print_str("\r\n");
+    print_str(cpm64_util::AUTHORS);
+    print_str("\r\n");
+}
+
+/// Print an unsigned integer in decimal.
+pub fn print_u64(mut v: u64) {
+    if v == 0 {
+        print_char(b'0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    for &b in &buf[i..] {
+        print_char(b);
+    }
+}
+
+/// Console status (BDOS 11): true if a character is ready.
+pub fn console_ready() -> bool {
+    result_a(bdos(11, 0, 0)) != 0
+}
+
+/// Direct console I/O (BDOS 6): 0xFF = read if ready (0 if none),
+/// otherwise output the byte.
+pub fn direct_console_io(v: u8) -> u8 {
+    result_a(bdos(6, v as u64, 0))
+}
+
+/// List (printer) output (BDOS 5).
+pub fn list_out(ch: u8) {
+    bdos(5, ch as u64, 0);
+}
+
+/// Get user number (BDOS 32 with 0xFF).
+pub fn get_user() -> u8 {
+    result_a(bdos(32, 0xFF, 0))
+}
+
+/// Set user number 0-15 (BDOS 32).
+pub fn set_user(user: u8) {
+    bdos(32, (user & 0x0F) as u64, 0);
+}
+
+/// One directory entry from SEARCH FIRST/NEXT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirEntryInfo {
+    pub user: u8,
+    pub name: [u8; 8],
+    pub ext: [u8; 3],
+    pub extent: u16,
+    pub records: u8,
+}
+
+impl DirEntryInfo {
+    /// "NAME.EXT" into `buf`; returns length.
+    pub fn filename(&self, buf: &mut [u8]) -> usize {
+        let mut n = 0;
+        for &b in self.name.iter() {
+            if b != b' ' && n < buf.len() {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        let has_ext = self.ext.iter().any(|&b| b != b' ');
+        if has_ext {
+            if n < buf.len() {
+                buf[n] = b'.';
+                n += 1;
+            }
+            for &b in self.ext.iter() {
+                if b != b' ' && n < buf.len() {
+                    buf[n] = b;
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+}
+
+static mut SEARCH_DMA: [u8; 128] = [0; 128];
+
+fn dir_entry_from_dma(slot: u8) -> DirEntryInfo {
+    let base = (slot as usize) * 32;
+    let dma = unsafe { &*core::ptr::addr_of!(SEARCH_DMA) };
+    let mut name = [b' '; 8];
+    let mut ext = [b' '; 3];
+    name.copy_from_slice(&dma[base + 1..base + 9]);
+    ext.copy_from_slice(&dma[base + 9..base + 12]);
+    DirEntryInfo {
+        user: dma[base],
+        name,
+        ext,
+        extent: dma[base + 12] as u16 | ((dma[base + 14] as u16) << 8),
+        records: dma[base + 15],
+    }
+}
+
+/// Search first (BDOS 17) with a wildcard FCB pattern. The DMA is
+/// temporarily pointed at an internal buffer and restored after.
+/// Note: results are one per extent; callers wanting unique files
+/// should skip extent > 0 duplicates (PIP/STAT do).
+pub fn search_first(pattern: &mut Fcb) -> Option<DirEntryInfo> {
+    set_dma(core::ptr::addr_of_mut!(SEARCH_DMA) as u64);
+    let r = result_a(bdos(17, pattern.addr(), 0));
+    if r == 0xFF {
+        None
+    } else {
+        Some(dir_entry_from_dma(r))
+    }
+}
+
+/// Search next (BDOS 18). Must follow search_first/search_next
+/// with no other search in between.
+pub fn search_next() -> Option<DirEntryInfo> {
+    let r = result_a(bdos(18, 0, 0));
+    if r == 0xFF {
+        None
+    } else {
+        Some(dir_entry_from_dma(r))
+    }
+}
+
+impl Fcb {
+    /// Build a wildcard pattern FCB from a parsed filespec.
+    pub fn from_filespec(spec: &cpm64_util::Filespec) -> Fcb {
+        let (name, ext) = spec.fcb_pattern();
+        let mut bytes = [0u8; 36];
+        bytes[0] = spec.drive.map(|d| d + 1).unwrap_or(0);
+        bytes[1..9].copy_from_slice(&name);
+        bytes[9..12].copy_from_slice(&ext);
+        Fcb { bytes }
+    }
+
+    /// Rename this file to `new_name` (BDOS 23; new name at FCB+16
+    /// in classic layout). Same drive only.
+    pub fn rename(&mut self, new_name: &str) -> bool {
+        let Some(new_fcb) = Fcb::new(new_name) else {
+            return false;
+        };
+        // Classic rename FCB: old name at 0, new name at +16.
+        let mut raw = [0u8; 36];
+        raw[..16].copy_from_slice(&self.bytes[..16]);
+        raw[16..32].copy_from_slice(&new_fcb.bytes[..16]);
+        result_a(bdos(23, raw.as_ptr() as u64, 0)) == 0
+    }
+
+    /// Compute file size in 128-byte records (BDOS 35).
+    pub fn compute_size_records(&mut self) -> Option<u32> {
+        if result_a(bdos(35, self.addr(), 0)) != 0 {
+            return None;
+        }
+        Some(
+            self.bytes[33] as u32
+                | ((self.bytes[34] as u32) << 8)
+                | ((self.bytes[35] as u32) << 16),
+        )
+    }
+
+    /// Random record number field.
+    pub fn random_record(&self) -> u32 {
+        self.bytes[33] as u32
+            | ((self.bytes[34] as u32) << 8)
+            | ((self.bytes[35] as u32) << 16)
+    }
+}
+
+/// Read a whole file (up to `buf` capacity) via sequential records.
+/// Returns bytes read (record-rounded: CP/M files are 128-byte
+/// records; text callers trim at ^Z). None if not found.
+pub fn read_file(spec: &cpm64_util::Filespec, buf: &mut [u8]) -> Option<usize> {
+    let mut fcb = Fcb::from_filespec(spec);
+    if !fcb.open() {
+        return None;
+    }
+    let mut total = 0usize;
+    let mut dma = [0u8; 128];
+    set_dma(dma.as_mut_ptr() as u64);
+    loop {
+        if fcb.read_seq() != 0 {
+            break;
+        }
+        let n = (buf.len() - total).min(128);
+        buf[total..total + n].copy_from_slice(&dma[..n]);
+        total += n;
+        if n < 128 {
+            break;
+        }
+    }
+    fcb.close();
+    Some(total)
+}
+
+/// Write a whole file, replacing any existing one. Data is padded
+/// to a 128-byte record with ^Z (text) — callers wanting binary
+/// padding pass pre-padded data. Returns false on error.
+pub fn write_file(spec: &cpm64_util::Filespec, data: &[u8]) -> bool {
+    let mut fcb = Fcb::from_filespec(spec);
+    let _ = fcb.delete();
+    let mut fcb = Fcb::from_filespec(spec);
+    if !fcb.make() {
+        return false;
+    }
+    let mut dma = [0x1Au8; 128];
+    set_dma(dma.as_mut_ptr() as u64);
+    let mut off = 0usize;
+    loop {
+        dma = [0x1Au8; 128];
+        let n = (data.len() - off).min(128);
+        dma[..n].copy_from_slice(&data[off..off + n]);
+        if fcb.write_seq() != 0 {
+            return false;
+        }
+        off += n;
+        if off >= data.len() {
+            break;
+        }
+    }
+    fcb.close()
+}
+
+/// BDOS function 101: drive information (STAT).
+pub const FUNC_GET_DRIVE_INFO: u64 = 101;
+pub const DRIVE_INFO_SIZE: u32 = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DriveInfo {
+    pub drive: u8,
+    /// 0 unknown, 1 ATA, 2 partition, 3 RAM, 4 USB, 5 AHCI, 6 NVMe.
+    pub kind_code: u8,
+    pub logged_in: bool,
+    pub read_only: bool,
+    pub block_size: u32,
+    pub capacity_bytes: u64,
+    pub free_bytes: u64,
+    pub used_bytes: u64,
+    pub dir_entries_total: u32,
+    pub dir_entries_used: u32,
+    pub user: u32,
+}
+
+impl DriveInfo {
+    pub fn kind_label(&self) -> &'static str {
+        match self.kind_code {
+            1 => "ATA disk",
+            2 => "ATA partition",
+            3 => "RAM disk",
+            4 => "USB disk",
+            5 => "AHCI disk",
+            6 => "NVMe disk",
+            _ => "disk",
+        }
+    }
+}
+
+/// Drive info for `drive` (0=A..25=Z; None = current). None if absent.
+pub fn get_drive_info(drive: Option<u8>) -> Option<DriveInfo> {
+    let mut block = [0u8; DRIVE_INFO_SIZE as usize];
+    block[0..4].copy_from_slice(&DRIVE_INFO_SIZE.to_le_bytes());
+    block[8] = drive.unwrap_or(0xFF);
+    if result_a(bdos(FUNC_GET_DRIVE_INFO, block.as_mut_ptr() as u64, 0)) != 0 {
+        return None;
+    }
+    let u32_at = |o: usize| u32::from_le_bytes(block[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_le_bytes(block[o..o + 8].try_into().unwrap());
+    Some(DriveInfo {
+        drive: block[8],
+        kind_code: block[9],
+        logged_in: block[10] != 0,
+        read_only: block[11] != 0,
+        block_size: u32_at(12),
+        capacity_bytes: u64_at(16),
+        free_bytes: u64_at(24),
+        used_bytes: u64_at(32),
+        dir_entries_total: u32_at(40),
+        dir_entries_used: u32_at(44),
+        user: u32_at(48),
+    })
+}
+
+/// BDOS function 102: console colours (DEVICE).
+pub const FUNC_CONSOLE_COLORS: u64 = 102;
+pub const CONSOLE_COLORS_SIZE: u32 = 32;
+
+fn console_colors_op(op: u8, fg: u32, bg: u32) -> Option<(u32, u32)> {
+    let mut block = [0u8; CONSOLE_COLORS_SIZE as usize];
+    block[0..4].copy_from_slice(&CONSOLE_COLORS_SIZE.to_le_bytes());
+    block[8] = op;
+    block[12..16].copy_from_slice(&fg.to_le_bytes());
+    block[16..20].copy_from_slice(&bg.to_le_bytes());
+    if result_a(bdos(FUNC_CONSOLE_COLORS, block.as_mut_ptr() as u64, 0)) != 0 {
+        return None;
+    }
+    let u32_at = |o: usize| u32::from_le_bytes(block[o..o + 4].try_into().unwrap());
+    Some((u32_at(12), u32_at(16)))
+}
+
+/// Current console colours (fg, bg) 0xRRGGBB.
+pub fn get_console_colors() -> Option<(u32, u32)> {
+    console_colors_op(0, 0, 0)
+}
+
+/// Set console colours; returns colours now in effect.
+pub fn set_console_colors(fg: u32, bg: u32) -> Option<(u32, u32)> {
+    console_colors_op(1, fg, bg)
+}
+
+/// Reset console colours to white on black.
+pub fn reset_console_colors() -> Option<(u32, u32)> {
+    console_colors_op(2, 0, 0)
+}
+
+/// Clear the screen with the current background colour.
+pub fn clear_screen() {
+    let _ = console_colors_op(3, 0, 0);
+}
+
+/// Bump allocator over the program heap (top 256 KiB of the
+/// program region, mapped zeroed by the loader). Deallocation is
+/// a no-op; the heap resets on every program run. This lets
+/// transients use alloc (String/Vec via cpm64-util).
+pub const PROGRAM_HEAP_BASE: usize = 0x4C0000;
+pub const PROGRAM_HEAP_SIZE: usize = 256 * 1024;
+
+struct BumpAlloc {
+    next: core::sync::atomic::AtomicUsize,
+}
+
+unsafe impl core::alloc::GlobalAlloc for BumpAlloc {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        use core::sync::atomic::Ordering;
+        let align = layout.align().max(8);
+        let mut cur = self.next.load(Ordering::Relaxed);
+        loop {
+            let aligned = (cur + align - 1) & !(align - 1);
+            let end = aligned.saturating_add(layout.size());
+            if end > PROGRAM_HEAP_BASE + PROGRAM_HEAP_SIZE {
+                return core::ptr::null_mut();
+            }
+            match self.next.compare_exchange_weak(
+                cur,
+                end,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return aligned as *mut u8,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: core::alloc::Layout) {}
+}
+
+#[global_allocator]
+static ALLOCATOR: BumpAlloc = BumpAlloc {
+    next: core::sync::atomic::AtomicUsize::new(PROGRAM_HEAP_BASE),
+};
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {

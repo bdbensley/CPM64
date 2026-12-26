@@ -1,0 +1,13 @@
+[package]
+name = "stat"
+version = "0.4.0"
+edition = "2021"
+description = "CPM64 transient command: STAT"
+
+[[bin]]
+name = "stat"
+path = "src/main.rs"
+
+[dependencies]
+cpm64-sys = { path = "../cpm64-sys" }
+cpm64-util = { path = "../cpm64-util" }

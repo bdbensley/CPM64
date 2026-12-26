@@ -1,12 +1,11 @@
 //! mkdisk: build an 8 MiB CPM64FS disk image seeded with sample files.
 //!
-//! Usage: `mkdisk <output.img> [hello.bin path] [meminfo.bin path]`
+//! Usage: `mkdisk <output.img> [program.bin ...]`
 //!
 //! Creates the image, formats it with CpmFs, writes the seed files
-//! embedded from `seed/` (HELLO.TXT, README.TXT), and — if a path to a
-//! flat binary is given as the second argument — writes it as file
-//! "HELLO" (no extension); a third argument is written as "MEMINFO".
-//! Prints a summary afterwards.
+//! embedded from `seed/` (HELLO.TXT, README.TXT), and writes each
+//! flat binary argument under its uppercased stem (hello.bin ->
+//! HELLO, pip.bin -> PIP, ...). Prints a summary afterwards.
 
 use cpmfs::{CpmFs, RamDisk, DISK_SIZE};
 use std::env;
@@ -18,15 +17,13 @@ const README_TXT: &[u8] = include_bytes!("../seed/README.TXT");
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 || args.len() > 4 {
+    if args.len() < 2 {
         return Err(format!(
-            "usage: {} <output.img> [hello.bin path] [meminfo.bin path]",
+            "usage: {} <output.img> [program.bin ...]",
             args.get(0).map(|s| s.as_str()).unwrap_or("mkdisk")
         ));
     }
     let output = &args[1];
-    let hello_path = args.get(2);
-    let meminfo_path = args.get(3);
 
     let mut disk = RamDisk::new(DISK_SIZE as usize);
     let mut fs = CpmFs::new(&mut disk);
@@ -42,31 +39,19 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("writing README.TXT failed: {e:?}"))?;
     written.push(("README.TXT".to_string(), README_TXT.len() as u64));
 
-    match hello_path {
-        Some(path) => match fs::read(path) {
-            Ok(bin) => {
-                fs.write("HELLO", 0, &bin)
-                    .map_err(|e| format!("writing HELLO failed: {e:?}"))?;
-                written.push(("HELLO".to_string(), bin.len() as u64));
-            }
-            Err(e) => {
-                eprintln!("warning: could not read hello binary '{path}': {e}; building image without HELLO");
-            }
-        },
-        None => {
-            eprintln!("warning: no hello binary given; building image without HELLO");
-        }
-    }
-
-    if let Some(path) = meminfo_path {
+    for path in &args[2..] {
+        let stem = std::path::Path::new(path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_ascii_uppercase())
+            .unwrap_or_default();
         match fs::read(path) {
             Ok(bin) => {
-                fs.write("MEMINFO", 0, &bin)
-                    .map_err(|e| format!("writing MEMINFO failed: {e:?}"))?;
-                written.push(("MEMINFO".to_string(), bin.len() as u64));
+                fs.write(&stem, 0, &bin)
+                    .map_err(|e| format!("writing {stem} failed: {e:?}"))?;
+                written.push((stem, bin.len() as u64));
             }
             Err(e) => {
-                eprintln!("warning: could not read meminfo binary '{path}': {e}; building image without MEMINFO");
+                eprintln!("warning: could not read program '{path}': {e}; skipping");
             }
         }
     }

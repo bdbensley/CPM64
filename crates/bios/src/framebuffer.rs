@@ -67,6 +67,10 @@ fn blank_cell() -> Cell {
     }
 }
 
+fn blank_cell_colors(fg: u32, bg: u32) -> Cell {
+    Cell { ch: ' ', fg, bg }
+}
+
 /// Pure, host-testable text grid (character cells + cursor).
 pub struct TextGrid {
     pub width: usize,
@@ -74,6 +78,9 @@ pub struct TextGrid {
     cells: Vec<Cell>,
     cursor_x: usize,
     cursor_y: usize,
+    /// Current text colours (0xRRGGBB), set via DEVICE / BDOS 102.
+    pub fg: u32,
+    pub bg: u32,
 }
 
 impl TextGrid {
@@ -87,13 +94,26 @@ impl TextGrid {
             cells: alloc::vec![blank_cell(); width.saturating_mul(height)],
             cursor_x: 0,
             cursor_y: 0,
+            fg: DEFAULT_FG,
+            bg: DEFAULT_BG,
         }
     }
 
-    /// Clear all cells to blank and move the cursor home.
+    /// Set current colours and recolour every existing cell, so a
+    /// DEVICE colour change applies to the whole screen at once.
+    pub fn set_colors(&mut self, fg: u32, bg: u32) {
+        self.fg = fg;
+        self.bg = bg;
+        for cell in self.cells.iter_mut() {
+            cell.fg = fg;
+            cell.bg = bg;
+        }
+    }
+
+    /// Clear all cells to blank (current background) and home.
     pub fn clear(&mut self) {
         for cell in self.cells.iter_mut() {
-            *cell = blank_cell();
+            *cell = blank_cell_colors(self.fg, self.bg);
         }
         self.cursor_x = 0;
         self.cursor_y = 0;
@@ -142,8 +162,8 @@ impl TextGrid {
                 if let Some(cell) = self.cells.get_mut(idx) {
                     *cell = Cell {
                         ch: c,
-                        fg: DEFAULT_FG,
-                        bg: DEFAULT_BG,
+                        fg: self.fg,
+                        bg: self.bg,
                     };
                 }
                 self.advance();
@@ -176,7 +196,7 @@ impl TextGrid {
         }
         if self.height == 1 {
             for cell in self.cells.iter_mut() {
-                *cell = blank_cell();
+                *cell = blank_cell_colors(self.fg, self.bg);
             }
             return;
         }
@@ -191,7 +211,7 @@ impl TextGrid {
         }
         let last = (self.height - 1) * self.width;
         for x in 0..self.width {
-            self.cells[last + x] = blank_cell();
+            self.cells[last + x] = blank_cell_colors(self.fg, self.bg);
         }
     }
 
@@ -267,15 +287,28 @@ impl FramebufferConsole {
         &self.grid
     }
 
-    /// Clear the grid and fill the whole framebuffer with black.
+    /// Current colours (fg, bg).
+    pub fn colors(&self) -> (u32, u32) {
+        (self.grid.fg, self.grid.bg)
+    }
+
+    /// Set colours, recolour the whole screen, repaint.
+    pub fn set_colors(&mut self, fg: u32, bg: u32) {
+        self.grid.set_colors(fg, bg);
+        self.render_all();
+    }
+
+    /// Clear the grid and fill the framebuffer with the current
+    /// background colour.
     pub fn clear(&mut self) {
         self.grid.clear();
         if self.framebuffer_addr == 0 || self.bytes_per_pixel == 0 {
             return;
         }
+        let bg = self.grid.bg;
         for y in 0..self.height {
             for x in 0..self.width {
-                self.write_pixel(x, y, DEFAULT_BG);
+                self.write_pixel(x, y, bg);
             }
         }
     }
@@ -339,9 +372,10 @@ impl FramebufferConsole {
         // Clear the pixel area first so scrolled-away glyphs do not
         // leave stale pixels (cells are redrawn over it anyway).
         if self.framebuffer_addr != 0 && self.bytes_per_pixel != 0 {
+            let bg = self.grid.bg;
             for y in 0..self.height {
                 for x in 0..self.width {
-                    self.write_pixel(x, y, DEFAULT_BG);
+                    self.write_pixel(x, y, bg);
                 }
             }
         }
@@ -510,6 +544,19 @@ mod tests {
         assert_eq!(g.get(0, 0).ch, 'b');
         assert_eq!(g.get(0, 1).ch, ' ');
         assert_eq!((g.cursor_x(), g.cursor_y()), (0, 1));
+    }
+
+    #[test]
+    fn grid_colors_apply_and_clear_uses_bg() {
+        let mut g = TextGrid::new(4, 2);
+        g.write_str("hi");
+        g.set_colors(0x00AA00, 0x0000AA);
+        assert_eq!(g.get(0, 0).fg, 0x00AA00);
+        assert_eq!(g.get(0, 0).bg, 0x0000AA);
+        g.clear();
+        assert_eq!(g.get(0, 0).bg, 0x0000AA);
+        g.put_char('x');
+        assert_eq!(g.get(0, 0).fg, 0x00AA00);
     }
 
     #[test]

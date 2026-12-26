@@ -252,7 +252,7 @@ pub const CPM_IMG: &[u8] = include_bytes!("../../../disk/cpm.img");
 /// Seed files for the RAM disk fallback-of-last-resort (used only if
 /// the embedded image somehow fails to mount — e.g. a stale build).
 pub const HELLO_TXT: &[u8] = b"Hello from drive A!\r\nThis is a sample text file for TYPE.\r\n";
-pub const README_TXT: &[u8] = b"CPM64 -- native 64-bit CP/M\r\n\r\nThis disk was created by mkdisk.\r\nCommands: DIR, TYPE, ERA, REN, SAVE, USER, DRIVES, FORMAT, USB, INSTALL, B:, BYE\r\nPrograms: HELLO\r\n";
+pub const README_TXT: &[u8] = b"CPM64 -- native 64-bit CP/M\r\n\r\nThis disk was created by mkdisk.\r\nCommands: DIR, TYPE, ERA, REN, SAVE, USER, DRIVES, FORMAT, USB, INSTALL, B:, BYE\r\nPrograms: HELLO MEMINFO PIP STAT DUMP ED DEVICE (on disk images)\r\n";
 
 /// The HELLO program flat binary, embedded in the kernel so the
 /// fallback RAM disk can carry it. Built by build.sh before the kernel.

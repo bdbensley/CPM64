@@ -95,4 +95,17 @@ impl Console for DualConsole {
     fn list_out(&mut self, ch: u8) {
         self.serial.write_byte(ch);
     }
+
+    fn set_console_colors(&mut self, fg: u32, bg: u32) -> bool {
+        self.fb.set_colors(fg, bg);
+        true
+    }
+
+    fn console_colors(&mut self) -> (u32, u32) {
+        self.fb.colors()
+    }
+
+    fn clear_screen(&mut self) {
+        self.fb.clear();
+    }
 }

@@ -1,29 +1,23 @@
 #!/bin/bash
 # Build everything for the native 64-bit CP/M OS.
-# Order matters: the hello binary must exist before the kernel builds
-# (the kernel embeds it for the RAM disk), and the disk image must
-# exist before the runner builds the UEFI image.
+# Transient programs must exist before mkdisk seeds the disk image,
+# and hello before the kernel (embedded for the RAM-disk fallback).
 set -e
 cd "$(dirname "$0")"
 source ~/.cargo/env
 
 OBJCOPY="$HOME/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objcopy"
 
-echo "== hello program (flat binary) =="
-# relocation-model=static: programs are flat binaries with no dynamic
-# linker, so they must not use GOT/PIE indirection (a PIE binary would
-# load function addresses from an all-zero GOT and jump to 0).
-RUSTFLAGS="-C link-arg=-Tcrates/hello/link.ld -C relocation-model=static" cargo +nightly build --target x86_64-unknown-none -p hello
-"$OBJCOPY" -O binary target/x86_64-unknown-none/debug/hello disk/hello.bin
-echo "   disk/hello.bin ($(stat -c%s disk/hello.bin) bytes)"
-
-echo "== meminfo program (flat binary) =="
-RUSTFLAGS="-C link-arg=-Tcrates/meminfo/link.ld -C relocation-model=static" cargo +nightly build --target x86_64-unknown-none -p meminfo
-"$OBJCOPY" -O binary target/x86_64-unknown-none/debug/meminfo disk/meminfo.bin
-echo "   disk/meminfo.bin ($(stat -c%s disk/meminfo.bin) bytes)"
+# relocation-model=static: flat binaries, no GOT/PIE indirection.
+for prog in hello meminfo pip stat dump ed device; do
+  echo "== $prog program (flat binary) =="
+  RUSTFLAGS="-C link-arg=-Tcrates/$prog/link.ld -C relocation-model=static" cargo +nightly build --target x86_64-unknown-none -p $prog
+  "$OBJCOPY" -O binary "target/x86_64-unknown-none/debug/$prog" "disk/$prog.bin"
+  echo "   disk/$prog.bin ($(stat -c%s disk/$prog.bin) bytes)"
+done
 
 echo "== CP/M disk image =="
-cargo run -q -p mkdisk -- disk/cpm.img disk/hello.bin disk/meminfo.bin
+cargo run -q -p mkdisk -- disk/cpm.img disk/hello.bin disk/meminfo.bin disk/pip.bin disk/stat.bin disk/dump.bin disk/ed.bin disk/device.bin
 
 echo "== kernel + UEFI boot image =="
 cargo +nightly build -p runner

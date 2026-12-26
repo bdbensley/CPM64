@@ -1,4 +1,4 @@
-CPM64 disk image (v0.3.6)
+CPM64 disk image (v0.4.0)
 ==================================
 
 This disk was built by mkdisk for the bare-metal 64-bit CP/M
@@ -23,8 +23,16 @@ install onto an internal HDD/SSD (erases that disk).
 Files on this disk:
   HELLO.TXT  - sample text file; try TYPE HELLO.TXT
   README.TXT - this file
-  HELLO      - sample flat binary program (when built with one)
+  HELLO      - sample flat binary program
   MEMINFO    - prints memory info (BDOS function 100)
+  PIP        - copy files: PIP B:=A:*.TXT, PIP CON:=README.TXT
+  STAT       - drive free/used and file sizes: STAT, STAT *.TXT
+  DUMP       - hex dump: DUMP HELLO.TXT
+  ED         - classic line editor: ED NOTES.TXT (H for help)
+  DEVICE     - devices and console colours:
+               DEVICE CONSOLE COLOR=GREEN ON BLACK
+               DEVICE CONSOLE RESET
+  DEVICE.CFG - created by DEVICE on A:; plain text, edit with ED
 
 Format: 512-byte sectors, 2048-byte blocks, 128-byte records,
 8 MiB disk, 64 directory entries. See crates/cpmfs for the

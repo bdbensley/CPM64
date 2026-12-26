@@ -50,6 +50,8 @@ pub mod usb_pure;
 
 pub use ata::{AtaDisk, AtaError};
 pub use dma::DmaPool;
-pub use framebuffer::{Cell, FramebufferConsole, PixelFormat, TextGrid};
+pub use framebuffer::{
+    Cell, FramebufferConsole, PixelFormat, TextGrid, DEFAULT_BG, DEFAULT_FG,
+};
 pub use keyboard::{KeyEvent, KeyboardState, Ps2Keyboard};
 pub use serial::Serial;
