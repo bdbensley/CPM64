@@ -26,9 +26,14 @@ release (0.2.0) added the BDOS drive table A:-Z:.
 tag GJBXNQ2): booted from USB stick, USB storage persistent as
 drive A:, internal and external keyboards typing, and `DIR`,
 `DRIVES`, `MEMINFO` (8,075 MiB usable RAM reported), and `HELLO`
-all run. `INSTALL` onto an internal disk is QEMU-verified but
-has **not yet been hardware-tested** — treat it accordingly, and
-only ever point it at a disk you are willing to erase.
+all run. `INSTALL` is **hardware-proven** on the same machine:
+installed from the stick onto a spare internal Toshiba
+MQ01ABD100 (the source-refusal safety was verified first — it
+refused to erase the boot stick), then booted from the internal
+disk through the firmware boot select with no stick present,
+drive A: on the AHCI disk, `DIR`/`DRIVES`/`HELLO` working, and
+a user file (`HELLO2.TXT`) carried over from the stick. Only
+ever point `INSTALL` at a disk you are willing to erase.
 
 A bootable x86-64 operating system that **is** CP/M, rewritten for
 64-bit. No emulation: the CCP (command processor), BDOS (file and
@@ -362,11 +367,12 @@ partition's last LBA is exactly the last usable LBA.
   4K-native logical sectors work via read-modify-write.
 * **Keyboard: USB HID boot protocol + PS/2 + serial.** US layout,
   shift/caps/ctrl (Ctrl-letter gives CP/M control codes). No mouse.
-* **QEMU is not real hardware.** USB boot/storage/keyboard are
-  verified on a real Dell laptop (see above) and USB, AHCI,
-  NVMe, and the install-from-stick flow are verified in QEMU
-  (see below); `INSTALL` to an internal disk has not yet been
-  run on real hardware. Real laptops vary: xHCI quirks,
+* **QEMU is not real hardware.** USB boot/storage/keyboard and
+  `INSTALL` to an internal AHCI disk (including booting from
+  that disk with no stick present) are verified on a real Dell
+  laptop (see above); USB, AHCI, NVMe, and the
+  install-from-stick flow are also verified in QEMU (see
+  below). Real laptops vary: xHCI quirks,
   internal-hub topology, firmware handoff, port routing on
   older Intel chipsets (ports routed to a companion EHCI
   controller are not switched to xHCI), AHCI controller
@@ -652,11 +658,13 @@ command (rescan) and take the next free letters.
 * Real-time clock driver.
 * Z80/8080 `.COM` compatibility layer (optional — an 8080 emulator
   as a *program*, not in the kernel).
-* Booting on real hardware (USB stick / hard disk). — **Done from
-  USB stick** on a real Dell laptop 2026-12-26 (persistent USB
-  A:, internal + external keyboards, DIR/DRIVES/MEMINFO/HELLO).
-  Still to do: `INSTALL` onto a real internal disk, and testing
-  across more machines.
+* Booting on real hardware (USB stick / hard disk). — **Done**
+  on a real Dell laptop 2026-12-26: USB stick boot (persistent
+  USB A:, internal + external keyboards,
+  DIR/DRIVES/MEMINFO/HELLO), `INSTALL` onto a spare internal
+  Toshiba AHCI disk, and booting from that disk through the
+  firmware boot select with no stick present. Still to do:
+  testing across more machines.
 * More populated drives: ATA secondary channel. — **Drive table
   done in v0.2; USB mass storage, AHCI, and NVMe done in v0.3**
   (xHCI + HID keyboard, internal HDD/SSD install + run, laptop
