@@ -34,6 +34,11 @@ Files on this disk:
                DEVICE CONSOLE RESET
   DEVICE.CFG - created by DEVICE on A:; plain text, edit with ED
 
+Note: USER n sets the user number (STAT shows it), but
+user-area file isolation is not yet implemented: all files
+are visible from every user area, and new files are created
+as user 0. Planned for later.
+
 Format: 512-byte sectors, 2048-byte blocks, 128-byte records,
 8 MiB disk, 64 directory entries. See crates/cpmfs for the
 filesystem implementation.

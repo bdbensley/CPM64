@@ -731,6 +731,14 @@ command (rescan) and take the next free letters.
   login vector (24), read-only vector (29), write-protect (28),
   and reset-drives (37) functions are fully implemented over the
   26-drive table.
+* **USER areas are not isolated yet.** `USER n` (0–15) sets the
+  user number — BDOS function 32 get/set works, STAT displays
+  it, and it persists across programs until reset/reboot — but
+  user-area file isolation is not yet implemented: DIR, PIP,
+  ED, and the other commands see all files from every user
+  area, and new files are created as user 0 regardless of the
+  current `USER n`. Classic CP/M user areas are separate
+  namespaces; CPM64's are not yet. Planned for later.
 * **No FAT support.** The disk is CP/M filesystem only.
 
 ## Roadmap
@@ -742,6 +750,9 @@ command (rescan) and take the next free letters.
   BDOS, and program format; the Rust cross-build is the
   toolchain. (DDT remains an open question for later.)
 * SUBMIT batch files (CCP command queue) — next transient work.
+* USER-area file isolation (separate namespaces per user
+  number 0–15; today `USER n` sets the number only — see
+  Known limitations).
 
 * Ring 3 + real syscalls (user/supervisor separation).
 * IDT and interrupts (timer, keyboard IRQ, ATA IRQ).
