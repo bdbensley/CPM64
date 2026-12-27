@@ -523,6 +523,14 @@ pub fn scsi_write10(lba: u32, blocks: u16, fua: bool) -> ([u8; 16], usize) {
     (cdb, 10)
 }
 
+/// SYNCHRONIZE CACHE(10) (0x35): flush the device write cache
+/// to the medium (shutdown sync; writes already use FUA).
+pub fn scsi_sync_cache10() -> ([u8; 16], usize) {
+    let mut cdb = [0u8; 16];
+    cdb[0] = 0x35;
+    (cdb, 10)
+}
+
 /// START STOP UNIT (0x1B), 6-byte CDB.
 ///
 /// `load_eject == true` loads the medium and starts the unit

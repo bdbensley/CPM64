@@ -218,6 +218,12 @@ impl<'a> System for KernelSystem<'a> {
         });
     }
 
+    fn print_bytes(&mut self, bytes: &[u8]) {
+        bdos_lock(|bdos| {
+            bdos.console_output_bytes(bytes);
+        });
+    }
+
     fn read_line(&mut self, buf: &mut [u8]) -> usize {
         // BDOS function 10 buffer at the scratch address:
         // [0]=max, [1]=len, [2..]=chars.
@@ -480,15 +486,35 @@ impl<'a> System for KernelSystem<'a> {
     }
 
     fn exit(&mut self) {
-        // Shut QEMU down via the isa-debug-exit device (port 0xF4).
-        // QEMU exits with status (value << 1) | 1; writing 0 is the
-        // clean-shutdown signal.
+        // Elegant shutdown (BYE / SHUTDOWN): sync every drive,
+        // say so, then ACPI S5 power-off on real hardware.
+        // Writes are already synchronous (AHCI FLUSH, NVMe/USB
+        // FUA, ATA FLUSH; no filesystem cache), so powering off
+        // at the prompt was already safe — this makes it polite
+        // and definite.
         use x86_64::instructions::port::Port;
+        self.print_str("\r\nSyncing drives...\r\n");
+        crate::storage::flush_all();
+        self.print_str("Drives synced. Shutting down -- safe to power off.\r\n");
+        // QEMU isa-debug-exit (clean-shutdown signal for tests);
+        // harmless on real hardware, which ignores port 0xF4.
         unsafe {
             Port::<u32>::new(0xF4).write(0);
         }
-        loop {
-            x86_64::instructions::hlt();
+        let rsdp = crate::RSDP_PHYS.load(core::sync::atomic::Ordering::Relaxed);
+        let offset = crate::PHYS_OFFSET.load(core::sync::atomic::Ordering::Relaxed);
+        match bios::acpi::find_power_off(rsdp, offset) {
+            Ok(po) => bios::acpi::power_off(&po),
+            Err(_) => {
+                // QEMU ACPI shutdown port, then halt politely.
+                unsafe {
+                    Port::<u16>::new(0x604).write(0x2000);
+                }
+                self.print_str("ACPI power-off unavailable. Safe to switch off now.\r\n");
+                loop {
+                    x86_64::instructions::hlt();
+                }
+            }
         }
     }
 }

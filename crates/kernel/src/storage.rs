@@ -198,14 +198,31 @@ pub fn raw_write(id: RawId, lba: u64, buf: &[u8]) -> Result<(), RawDiskError> {
     }
 }
 
-/// Flush a raw disk's write cache where the driver has a separate
-/// flush (NVMe; AHCI writes already FLUSH, USB writes use FUA).
+/// Flush a raw disk's write cache. Every write path already
+/// reaches the medium before reporting success (AHCI FLUSH,
+/// NVMe/USB FUA, ATA FLUSH), so this is shutdown belt-and-braces.
 pub fn raw_flush(id: RawId) {
-    if let RawId::Nvme(nsid) = id {
-        if let Some(controller) = NVME.lock().as_mut() {
-            let _ = controller.flush(nsid);
+    match id {
+        RawId::Ahci(port) => {
+            if let Some(controller) = AHCI.lock().as_mut() {
+                let _ = controller.flush(port);
+            }
         }
+        RawId::Nvme(nsid) => {
+            if let Some(controller) = NVME.lock().as_mut() {
+                let _ = controller.flush(nsid);
+            }
+        }
+        RawId::Usb { slot, lun } => crate::usb::sync_storage(slot, lun),
     }
+}
+
+/// Sync every known disk (internal + USB) for shutdown.
+pub fn flush_all() {
+    for disk in internal_disks() {
+        raw_flush(disk.raw_id());
+    }
+    crate::usb::sync_all_storage();
 }
 
 /// Adapter: a window of an internal disk as a `cpmfs::Disk`

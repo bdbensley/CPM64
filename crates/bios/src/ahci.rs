@@ -496,6 +496,12 @@ impl AhciController {
         self.issue_by_index(port_index, ata_cmd::FLUSH_CACHE_EXT, 0, 0, false, 0)
     }
 
+    /// Flush the write cache on the disk at `port_index`
+    /// (shutdown sync; writes already FLUSH after each batch).
+    pub fn flush(&mut self, port_index: usize) -> Result<(), RawDiskError> {
+        self.issue_by_index(port_index, ata_cmd::FLUSH_CACHE_EXT, 0, 0, false, 0)
+    }
+
     fn issue_by_index(
         &self,
         port_index: usize,

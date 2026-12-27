@@ -34,6 +34,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod acpi;
 pub mod ahci;
 pub mod ata;
 pub mod dma;
@@ -51,7 +52,7 @@ pub mod usb_pure;
 pub use ata::{AtaDisk, AtaError};
 pub use dma::DmaPool;
 pub use framebuffer::{
-    Cell, FramebufferConsole, PixelFormat, TextGrid, DEFAULT_BG, DEFAULT_FG,
+    Cell, CursorStyle, FramebufferConsole, PixelFormat, TextGrid, DEFAULT_BG, DEFAULT_FG,
 };
 pub use keyboard::{KeyEvent, KeyboardState, Ps2Keyboard};
 pub use serial::Serial;

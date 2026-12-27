@@ -20,14 +20,28 @@
 //!
 //! # Scrolling
 //!
-//! When the grid scrolls, the pixel rows are shifted up with a
-//! single overlapping copy (memmove) and only the new bottom row is
-//! cleared — never a full clear + re-render, which on an uncached
-//! framebuffer is slow enough to tear visibly on real hardware
-//! (seen on Brett's Dell, 2026-12-27). `write_str` batches: a
-//! string that scrolls many times moves pixels once at the end.
-//! A plain character write draws only that glyph, with word-sized
-//! pixel writes.
+//! Rendering goes into a shadow framebuffer in ordinary cached RAM
+//! (when it fits the size cap); only dirty pixel-row spans are
+//! blitted to the real framebuffer, with wide row copies, at the
+//! end of each public write. Scrolling is a memmove inside the
+//! shadow — the uncached GOP framebuffer is never read, and a
+//! batched string (TYPE, DIR) that scrolls many lines touches
+//! VRAM once, write-only, instead of once per line. On Brett's
+//! Dell the old per-line VRAM read+write scroll took ~1 s per
+//! TYPE screen (2026-12-27); the shadow + batching cuts VRAM
+//! traffic by roughly the number of lines scrolled. Above the
+//! shadow cap (very large modes) drawing falls back to direct
+//! framebuffer writes, still batched.
+//!
+//! # Cursor
+//!
+//! A block (default), underline, or off cursor is painted into the
+//! shadow at the grid cursor position and blitted with the dirty
+//! spans. It is erased before any output/scroll/repaint and
+//! repainted after, so it never leaves a ghost cell; the kernel's
+//! keyboard poll loop toggles the blink phase (see
+//! [`FramebufferConsole::tick_cursor`]). Painting is one cell, so
+//! blinking and echo stay cheap at every font scale.
 
 use alloc::vec::Vec;
 use font8x8::{BASIC_FONTS, UnicodeFonts};
@@ -57,6 +71,31 @@ impl Default for Cell {
             fg: 0xFFFFFF, // white
             bg: 0x000000,
         }
+    }
+}
+
+/// Console cursor style (DEVICE CONSOLE CURSOR=...).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CursorStyle {
+    /// Inverted cell (default).
+    #[default]
+    Block,
+    /// Bar along the bottom of the cell.
+    Underline,
+    /// No cursor.
+    Off,
+}
+
+impl CursorStyle {
+    /// BDOS 102 / DEVICE.CFG code: 0 block, 1 underline, 2 off.
+    pub fn code(self) -> u32 {
+        match self { CursorStyle::Block => 0, CursorStyle::Underline => 1, CursorStyle::Off => 2 }
+    }
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code { 0 => Some(CursorStyle::Block), 1 => Some(CursorStyle::Underline), 2 => Some(CursorStyle::Off), _ => None }
+    }
+    pub fn name(self) -> &'static str {
+        match self { CursorStyle::Block => "BLOCK", CursorStyle::Underline => "UNDERLINE", CursorStyle::Off => "OFF" }
     }
 }
 
@@ -249,7 +288,23 @@ pub struct FramebufferConsole {
     grid: TextGrid,
     /// Glyph scale 1..=4: cell = 8*scale px (DEVICE FONT=n).
     scale: usize,
+    /// Shadow framebuffer in cached RAM, packed `width` pixels per
+    /// row (no stride padding). Empty = direct-to-VRAM fallback.
+    shadow: Vec<u8>,
+    /// Dirty x-span (pixels, end-exclusive) per pixel row, blitted
+    /// to VRAM by `flush`. Only meaningful with a shadow.
+    dirty: Vec<Option<(usize, usize)>>,
+    cursor_style: CursorStyle,
+    /// Blink phase: true = cursor should be visible.
+    cursor_blink_on: bool,
+    /// Cursor currently painted into shadow/VRAM (erase before output).
+    cursor_painted: bool,
 }
+
+/// Largest shadow framebuffer allocated (16 MiB covers 2560x1600x4;
+/// the 32 MiB kernel heap must also hold RAM disks). Larger modes
+/// draw directly to VRAM.
+const SHADOW_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 impl FramebufferConsole {
     /// Create a console over the framebuffer at `framebuffer_addr`
@@ -266,6 +321,17 @@ impl FramebufferConsole {
         format: PixelFormat,
     ) -> Self {
         let stride = if stride == 0 { width } else { stride };
+        let shadow_len = width
+            .saturating_mul(height)
+            .saturating_mul(bytes_per_pixel);
+        let shadow = if framebuffer_addr != 0
+            && shadow_len > 0
+            && shadow_len <= SHADOW_MAX_BYTES
+        {
+            alloc::vec![0u8; shadow_len]
+        } else {
+            Vec::new()
+        };
         let mut console = FramebufferConsole {
             framebuffer_addr,
             width,
@@ -275,6 +341,11 @@ impl FramebufferConsole {
             format,
             grid: TextGrid::new(width / 8, height / 8),
             scale: 1,
+            shadow,
+            dirty: alloc::vec![None; height],
+            cursor_style: CursorStyle::Block,
+            cursor_blink_on: true,
+            cursor_painted: false,
         };
         console.clear();
         console
@@ -306,6 +377,7 @@ impl FramebufferConsole {
         if scale == self.scale {
             return true;
         }
+        self.erase_cursor();
         self.scale = scale;
         let (cols, rows) = (self.cols(), self.rows());
         let mut grid = TextGrid::new(cols, rows);
@@ -321,6 +393,8 @@ impl FramebufferConsole {
         grid.cursor_y = self.grid.cursor_y().min(rows.saturating_sub(1));
         self.grid = grid;
         self.render_all();
+        self.paint_cursor();
+        self.flush();
         true
     }
 
@@ -336,19 +410,96 @@ impl FramebufferConsole {
 
     /// Set colours, recolour the whole screen, repaint.
     pub fn set_colors(&mut self, fg: u32, bg: u32) {
+        self.erase_cursor();
         self.grid.set_colors(fg, bg);
         self.render_all();
+        self.paint_cursor();
+        self.flush();
+    }
+
+    /// Current cursor style.
+    pub fn cursor_style(&self) -> CursorStyle { self.cursor_style }
+
+    /// Set cursor style; repainted immediately (blink phase on).
+    pub fn set_cursor_style(&mut self, style: CursorStyle) {
+        self.erase_cursor();
+        self.cursor_style = style;
+        self.cursor_blink_on = true;
+        self.paint_cursor();
+        self.flush();
+    }
+
+    /// Blink phase currently on (cursor visible)?
+    pub fn cursor_blink_on(&self) -> bool { self.cursor_blink_on }
+
+    /// Toggle the blink phase and repaint/erase the one cursor
+    /// cell. Called from the kernel keyboard poll loop while
+    /// waiting for input; output paths erase/repaint themselves.
+    pub fn tick_cursor(&mut self) {
+        self.cursor_blink_on = !self.cursor_blink_on;
+        if self.cursor_blink_on { self.paint_cursor(); } else { self.erase_cursor(); }
+        self.flush();
+    }
+
+    /// Force blink phase on and show the cursor (entering an
+    /// input wait, so the cursor is solid the moment you look).
+    pub fn show_cursor(&mut self) {
+        self.cursor_blink_on = true;
+        self.paint_cursor();
+        self.flush();
+    }
+
+    /// Paint the cursor into the shadow at the grid position.
+    /// Block inverts the cell; underline bars its bottom rows.
+    fn paint_cursor(&mut self) {
+        if self.cursor_painted || !self.cursor_blink_on
+            || self.cursor_style == CursorStyle::Off
+            || self.cols() == 0 || self.rows() == 0 {
+            return;
+        }
+        let (cx, cy) = (self.grid.cursor_x(), self.grid.cursor_y());
+        let cell = self.grid.get(cx, cy);
+        match self.cursor_style {
+            CursorStyle::Block => {
+                self.draw_cell(cx, cy, Cell { ch: cell.ch, fg: cell.bg, bg: cell.fg });
+            }
+            CursorStyle::Underline => {
+                self.draw_cell(cx, cy, cell);
+                let cell_px = self.cell();
+                let h = (2 * self.scale).min(cell_px);
+                self.fill_rect(cx * cell_px, cy * cell_px + cell_px - h, cell_px, h, cell.fg);
+            }
+            CursorStyle::Off => return,
+        }
+        self.cursor_painted = true;
+    }
+
+    /// Erase a painted cursor by redrawing its cell from the grid.
+    /// Must run before output/scroll/repaint moves anything.
+    fn erase_cursor(&mut self) {
+        if !self.cursor_painted {
+            return;
+        }
+        self.cursor_painted = false;
+        if self.cols() > 0 && self.rows() > 0 {
+            let (cx, cy) = (self.grid.cursor_x(), self.grid.cursor_y());
+            let cell = self.grid.get(cx, cy);
+            self.draw_cell(cx, cy, cell);
+        }
     }
 
     /// Clear the grid and fill the framebuffer with the current
     /// background colour.
     pub fn clear(&mut self) {
+        self.erase_cursor();
         self.grid.clear();
         if self.framebuffer_addr == 0 || self.bytes_per_pixel == 0 {
             return;
         }
         let bg = self.grid.bg;
         self.fill_rect(0, 0, self.width, self.height, bg);
+        self.paint_cursor();
+        self.flush();
     }
 
     /// Packed little-endian pixel bytes for `color` in this format,
@@ -376,6 +527,53 @@ impl FramebufferConsole {
             }
     }
 
+    fn has_shadow(&self) -> bool {
+        !self.shadow.is_empty()
+    }
+
+    /// Mark pixel rows `y0..y1`, columns `x0..x1` dirty for blit.
+    fn mark_dirty(&mut self, x0: usize, y0: usize, x1: usize, y1: usize) {
+        if !self.has_shadow() {
+            return;
+        }
+        let x1 = x1.min(self.width);
+        for y in y0..y1.min(self.height) {
+            if let Some(span) = self.dirty.get_mut(y) {
+                *span = Some(match *span {
+                    Some((a, b)) => (a.min(x0), b.max(x1)),
+                    None => (x0, x1),
+                });
+            }
+        }
+    }
+
+    /// Blit dirty shadow spans to the real framebuffer: write-only,
+    /// one wide copy per dirty row span. No-op without a shadow
+    /// (direct mode already wrote VRAM) or when nothing is dirty.
+    pub fn flush(&mut self) {
+        if !self.has_shadow() || !self.pixel_writable() {
+            return;
+        }
+        let bpp = self.bytes_per_pixel;
+        for y in 0..self.height.min(self.dirty.len()) {
+            if let Some((x0, x1)) = self.dirty[y].take() {
+                if x1 <= x0 {
+                    continue;
+                }
+                let src = (y * self.width + x0) * bpp;
+                let len = (x1 - x0) * bpp;
+                let dst = (self.framebuffer_addr + (y * self.stride + x0) * bpp) as *mut u8;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.shadow.as_ptr().add(src),
+                        dst,
+                        len,
+                    )
+                };
+            }
+        }
+    }
+
     /// Fill a pixel rectangle with one colour, word-at-a-time where
     /// the format allows (4 bpp: one u32 write per pixel instead of
     /// four byte writes — framebuffer writes are uncached).
@@ -386,6 +584,35 @@ impl FramebufferConsole {
         let packed = self.packed_pixel(color);
         let x1 = (x0 + w).min(self.width);
         let y1 = (y0 + h).min(self.height);
+        if self.has_shadow() {
+            let bpp = self.bytes_per_pixel;
+            let bytes = packed.to_le_bytes();
+            for y in y0..y1 {
+                let row = (y * self.width + x0) * bpp;
+                let n = x1.saturating_sub(x0);
+                match bpp {
+                    4 => {
+                        for i in 0..n {
+                            self.shadow[row + i * 4..row + i * 4 + 4]
+                                .copy_from_slice(&bytes);
+                        }
+                    }
+                    3 => {
+                        for i in 0..n {
+                            self.shadow[row + i * 3..row + i * 3 + 3]
+                                .copy_from_slice(&bytes[..3]);
+                        }
+                    }
+                    _ => {
+                        for i in 0..n {
+                            self.shadow[row + i] = bytes[0];
+                        }
+                    }
+                }
+            }
+            self.mark_dirty(x0, y0, x1, y1);
+            return;
+        }
         for y in y0..y1 {
             let row = self.framebuffer_addr + (y * self.stride + x0) * self.bytes_per_pixel;
             let n = x1.saturating_sub(x0);
@@ -425,6 +652,18 @@ impl FramebufferConsole {
         }
         let text_h = self.rows() * self.cell();
         let shift = (lines * self.cell()).min(text_h);
+        if self.has_shadow() {
+            // Memmove inside cached RAM; VRAM is only written once,
+            // by flush, and never read.
+            let row_bytes = self.width * self.bytes_per_pixel;
+            if shift < text_h {
+                self.shadow.copy_within(shift * row_bytes..text_h * row_bytes, 0);
+            }
+            self.mark_dirty(0, 0, self.width, text_h);
+            let bg = self.grid.bg;
+            self.fill_rect(0, text_h - shift, self.width, shift, bg);
+            return;
+        }
         let row_bytes = self.width * self.bytes_per_pixel;
         let stride_bytes = self.stride * self.bytes_per_pixel;
         if shift < text_h {
@@ -441,6 +680,13 @@ impl FramebufferConsole {
     /// Write one character: updates the grid and draws the glyph
     /// (or, when the write scrolls the grid, re-renders everything).
     pub fn write_char(&mut self, ch: char) {
+        self.erase_cursor();
+        self.write_char_inner(ch);
+        self.paint_cursor();
+        self.flush();
+    }
+
+    fn write_char_inner(&mut self, ch: char) {
         if self.cols() == 0 || self.rows() == 0 {
             return;
         }
@@ -476,6 +722,9 @@ impl FramebufferConsole {
     /// Byte form of `write_str` (console output is bytes; each byte
     /// is one glyph cell).
     pub fn write_bytes(&mut self, bytes: &[u8]) {
+        // Erased once for the whole batch (scroll included),
+        // repainted once at the end: no per-line cursor cost.
+        self.erase_cursor();
         let mut pending_scrolls = 0usize;
         for &b in bytes {
             let ch = b as char;
@@ -483,7 +732,7 @@ impl FramebufferConsole {
                 self.grid.put_char(ch);
                 pending_scrolls += 1;
             } else if pending_scrolls == 0 {
-                self.write_char(ch);
+                self.write_char_inner(ch);
             } else {
                 // Position will shift with the pending scroll; the
                 // bottom-row redraw at the end covers it.
@@ -499,6 +748,9 @@ impl FramebufferConsole {
                 self.redraw_rows(first, self.rows());
             }
         }
+        self.paint_cursor();
+        // One VRAM blit for the whole batch, however much scrolled.
+        self.flush();
     }
 
     /// Redraw character rows `first..last` from the grid.
@@ -564,6 +816,27 @@ impl FramebufferConsole {
         if self.pixel_writable() && self.bytes_per_pixel == 4 {
             let fg = self.packed_pixel(cell.fg);
             let bg = self.packed_pixel(cell.bg);
+            if self.has_shadow() {
+                let (fgb, bgb) = (fg.to_le_bytes(), bg.to_le_bytes());
+                for row in 0..8usize {
+                    let bits = glyph[row];
+                    for sy in 0..scale {
+                        let y = py0 + row * scale + sy;
+                        if y >= self.height { break; }
+                        for col in 0..8usize {
+                            let v = if bits & (1u8 << col) != 0 { &fgb } else { &bgb };
+                            for sx in 0..scale {
+                                let x = px0 + col * scale + sx;
+                                if x >= self.width { break; }
+                                let o = (y * self.width + x) * 4;
+                                self.shadow[o..o + 4].copy_from_slice(v);
+                            }
+                        }
+                    }
+                }
+                self.mark_dirty(px0, py0, px0 + 8 * scale, py0 + 8 * scale);
+                return;
+            }
             for row in 0..8usize {
                 let bits = glyph[row];
                 for sy in 0..scale {
@@ -602,6 +875,7 @@ impl FramebufferConsole {
                 }
             }
         }
+        self.mark_dirty(px0, py0, px0 + 8 * scale, py0 + 8 * scale);
     }
 
     /// Write one pixel (colour `0xRRGGBB`) at (`x`, `y`).
@@ -623,6 +897,15 @@ impl FramebufferConsole {
         let r = ((color >> 16) & 0xFF) as u8;
         let g = ((color >> 8) & 0xFF) as u8;
         let b = (color & 0xFF) as u8;
+        if self.has_shadow() {
+            let packed = self.packed_pixel(color).to_le_bytes();
+            let o = (y * self.width + x) * self.bytes_per_pixel;
+            let n = self.bytes_per_pixel.min(4);
+            if o + n <= self.shadow.len() {
+                self.shadow[o..o + n].copy_from_slice(&packed[..n]);
+            }
+            return;
+        }
         let offset = (y * self.stride + x).saturating_mul(self.bytes_per_pixel);
         let ptr = (self.framebuffer_addr as *mut u8).wrapping_add(offset);
         unsafe {
@@ -826,6 +1109,7 @@ mod tests {
         // not possible; instead verify the glyph lit a pixel at all
         // and that clear() zeroes the buffer.
         assert!(fb.iter().any(|&b| b != 0));
+        con.set_cursor_style(CursorStyle::Off);
         con.clear();
         assert!(fb.iter().all(|&b| b == 0));
         assert_eq!(con.grid().get(0, 0).ch, ' ');
@@ -852,6 +1136,10 @@ mod tests {
                 .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
         };
         assert!(row_has_colour(0), "top row must still show 'H'");
+        // Bottom row holds only the blinking block cursor at (0,1);
+        // blink it off and the row must be blank (no scroll ghost).
+        assert!(row_has_colour(8), "cursor must show on bottom row");
+        con.tick_cursor();
         assert!(!row_has_colour(8), "bottom row must be blank after scroll");
     }
 
@@ -915,11 +1203,99 @@ mod tests {
         // 'H' glyph pixel (0,0) scaled to 2x2 block: (1,1) lit.
         let o = (width + 1) * bpp;
         assert_eq!(&fb[o..o + 3], &[0xFF, 0xFF, 0xFF]);
-        // Bottom character row (pixel rows 16..32) blank.
+        // Bottom character row (pixel rows 16..32) blank apart from
+        // the block cursor; blink off, then it must be all blank.
+        con.tick_cursor();
         assert!(fb[16 * width * bpp..].chunks_exact(bpp).all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0));
+        con.tick_cursor();
         assert!(con.set_font_scale(1));
         assert_eq!((con.cols(), con.rows()), (8, 4));
         assert_eq!(con.grid().get(0, 0).ch, 'H');
+    }
+
+    #[test]
+    fn console_shadow_flush_blits_dirty_and_clears() {
+        // Shadow path: after a public write the fake VRAM matches,
+        // dirty spans are cleared, and a second flush is a no-op
+        // (VRAM untouched even if scribbled on between flushes).
+        let (width, height, bpp) = (64usize, 32usize, 4usize);
+        let mut fb = fake_fb(width, height, bpp);
+        let mut con = FramebufferConsole::new(
+            fb.as_mut_ptr() as usize, width, height, width, bpp, PixelFormat::Rgb);
+        assert!(con.has_shadow());
+        con.write_str("hello\nworld\nmore\nlines\nscroll\n");
+        assert!(con.dirty.iter().all(|d| d.is_none()));
+        let snapshot = fb.clone();
+        fb[0] = 0xEE;
+        con.flush();
+        assert_eq!(fb[0], 0xEE, "clean flush must not rewrite VRAM");
+        fb[0] = snapshot[0];
+        // Batched long output through shadow == char by char.
+        let mut fb2 = fake_fb(width, height, bpp);
+        let mut con2 = FramebufferConsole::new(
+            fb2.as_mut_ptr() as usize, width, height, width, bpp, PixelFormat::Rgb);
+        for ch in "hello\nworld\nmore\nlines\nscroll\n".chars() {
+            con2.write_char(ch);
+        }
+        assert_eq!(fb, fb2);
+    }
+
+    #[test]
+    fn console_cursor_block_underline_off_and_no_ghost() {
+        // 8 cols x 4 rows at font 1; 4 cols x 2 rows at font 2.
+        let (width, height, bpp) = (64usize, 32usize, 4usize);
+        let mut fb = fake_fb(width, height, bpp);
+        let mut con = FramebufferConsole::new(
+            fb.as_mut_ptr() as usize, width, height, width, bpp, PixelFormat::Rgb);
+        let px = |fb: &[u8], x: usize, y: usize| fb[(y * width + x) * bpp];
+        // Default BLOCK, blink on: inverted cell at (0,0) = white.
+        assert_eq!(con.cursor_style(), CursorStyle::Block);
+        assert_eq!(px(&fb, 0, 0), 0xFF);
+        assert_eq!(px(&fb, 7, 7), 0xFF);
+        // Blink off erases to background; on repaints.
+        con.tick_cursor();
+        assert_eq!(px(&fb, 0, 0), 0);
+        con.tick_cursor();
+        assert_eq!(px(&fb, 0, 0), 0xFF);
+        // Typing moves the cursor; old cell shows the glyph, not a
+        // leftover block (space cell (1,0) is the new cursor).
+        con.write_str("H ");
+        assert_eq!(con.grid().cursor_x(), 2);
+        assert_eq!(px(&fb, 2, 0), 0, "'H' background pixel, no ghost");
+        assert_eq!(px(&fb, 16, 0), 0xFF, "cursor at column 2");
+        // Scroll: cursor erased before, repainted on bottom row,
+        // no ghost block scrolled up with the text.
+        con.write_str("\n\n\n\n");
+        assert_eq!(con.grid().cursor_y(), 3);
+        assert_eq!(px(&fb, 0, 24), 0xFF, "cursor on bottom row");
+        con.tick_cursor(); // blink off: whole bottom row blank
+        assert!(fb[24 * width * bpp..].chunks_exact(bpp)
+            .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0));
+        con.show_cursor();
+        // UNDERLINE: only bottom 2 pixel rows of the cell lit.
+        con.set_cursor_style(CursorStyle::Underline);
+        assert_eq!(px(&fb, 0, 24), 0);
+        assert_eq!(px(&fb, 0, 30), 0xFF);
+        assert_eq!(px(&fb, 7, 31), 0xFF);
+        // OFF: nothing painted, ticking stays dark.
+        con.set_cursor_style(CursorStyle::Off);
+        assert_eq!(px(&fb, 0, 30), 0);
+        con.tick_cursor();
+        con.tick_cursor();
+        assert_eq!(px(&fb, 0, 30), 0);
+        // Font 4: block cursor is a full 32px cell.
+        con.set_cursor_style(CursorStyle::Block);
+        assert!(con.set_font_scale(4));
+        assert_eq!((con.cols(), con.rows()), (2, 1));
+        assert_eq!(px(&fb, 0, 0), 0xFF);
+        assert_eq!(px(&fb, 31, 31), 0xFF);
+        // Colours: cursor inverts current fg/bg (green on blue ->
+        // blue glyph cell on green block).
+        assert!(con.set_font_scale(1));
+        con.set_colors(0x00AA00, 0x0000AA);
+        let (cx, cy) = (con.grid().cursor_x(), con.grid().cursor_y());
+        let o = (cy * 8 * width + cx * 8) * bpp;
+        assert_eq!(&fb[o..o + 3], &[0x00, 0xAA, 0x00], "block = fg colour");
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! USB (rescan/report USB devices), INSTALL (list raw disks /
 //! install onto an internal disk, typed ERASE confirmation),
 //! drive switching (`B:`), and
-//! BYE (v1 extension: clean shutdown).
+//! BYE / SHUTDOWN (clean shutdown: sync drives, power off).
 //! Anything else is run as a native program: the name as given,
 //! then `<name>.BIN`. Drive letters run A:-Z:; switching to a
 //! drive that is not installed reports `No drive X:` and leaves
@@ -48,6 +48,14 @@ pub enum CcpAction {
 pub trait System {
     fn print_str(&mut self, s: &str);
     fn print_char(&mut self, ch: u8);
+    /// Print a run of bytes at once. The kernel override batches
+    /// console output so TYPE scrolls/blits once per file instead
+    /// of once per line (v0.4.3 fast scrolling).
+    fn print_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.print_char(b);
+        }
+    }
     /// Read a line from the console (backspace + echo handled), without
     /// the trailing CR. Returns the number of bytes placed in `buf`.
     fn read_line(&mut self, buf: &mut [u8]) -> usize;
@@ -291,9 +299,9 @@ impl<S: System> Ccp<S> {
                 } else {
                     match self.sys.read_file(drive, name) {
                         Some(data) => {
-                            for &b in &data {
-                                self.sys.print_char(b);
-                            }
+                            // One batched write: the console scrolls
+                            // in its shadow and blits VRAM once.
+                            self.sys.print_bytes(&data);
                             self.sys.print_str("\r\n");
                         }
                         None => self.sys.print_str("File not found\r\n"),
@@ -425,7 +433,7 @@ impl<S: System> Ccp<S> {
                 Ok(n) if n <= 15 => self.sys.set_user(n),
                 _ => self.sys.print_str("Usage: USER n (0-15)\r\n"),
             },
-            "BYE" => {
+            "BYE" | "SHUTDOWN" => {
                 return CcpAction::Exit;
             }
             _ => {
@@ -902,6 +910,8 @@ mod tests {
     fn bye_exits() {
         let mut c = ccp();
         let action = c.execute("BYE");
+        assert_eq!(action, CcpAction::Exit);
+        let action = c.execute("SHUTDOWN");
         assert_eq!(action, CcpAction::Exit);
     }
 

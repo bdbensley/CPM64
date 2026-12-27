@@ -37,7 +37,8 @@ use crate::pci::PciAddress;
 use crate::timing::{delay_ms, rdtsc};
 use crate::usb_pure::{
     build_cbw, parse_config_descriptor, parse_csw, parse_device_descriptor, scsi_inquiry,
-    scsi_read10, scsi_read_capacity10, scsi_request_sense, scsi_test_unit_ready, scsi_write10,
+    scsi_read10, scsi_read_capacity10, scsi_request_sense, scsi_sync_cache10, scsi_test_unit_ready,
+    scsi_write10,
     setup_packet, ConfigDescriptor, HidKeyboardState, Trb,
 };
 use alloc::collections::VecDeque;
@@ -2200,6 +2201,14 @@ impl UsbController {
             );
             self.reset_endpoint(slot_id, dci);
         }
+    }
+
+    /// Flush a storage LUN's write cache (SYNCHRONIZE CACHE).
+    /// Writes already use FUA; this is the shutdown belt-and-braces.
+    pub fn storage_sync(&mut self, dev: &StorageDevice) -> Result<(), UsbError> {
+        let (cdb, len) = scsi_sync_cache10();
+        self.bot_command(dev.slot_id, dev.lun, &cdb[..len], None)?;
+        Ok(())
     }
 
     /// Read one 512-byte CP/M sector from a storage LUN.

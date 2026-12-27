@@ -2,7 +2,26 @@
 
 By Brett Bensley and Mark Bensley.
 
-Version **0.4.2**. New in this release: **ED/PIP/DUMP panic fix
+Version **0.4.3**. New in this release: **elegant shutdown** —
+`BYE` or `SHUTDOWN` syncs every drive (AHCI/NVMe flush, USB
+SYNCHRONIZE CACHE), prints "safe to power off", and attempts
+ACPI S5 power-off on real hardware (RSDP/FADT/DSDT `\_S5`
+parsed, checksummed; halt with a message if ACPI is
+unavailable). Writes were already synchronous with no
+filesystem cache (AHCI FLUSH, NVMe/USB FUA, ATA FLUSH per
+write), so powering off at the prompt was already safe; BYE
+makes it polite and definite. Also **blinking console
+cursor** (block by default; `DEVICE CONSOLE CURSOR=BLOCK`,
+`UNDERLINE`, or `OFF`, persisted as `CONSOLE.CURSOR` in
+`A:DEVICE.CFG`, correct at every font scale/colour, erased
+before output/scroll so it never ghosts) and **fast scrolling** —
+the console renders into a shadow framebuffer in cached RAM and
+blits only dirty row spans to the (uncached) GOP framebuffer,
+write-only, once per batched write; TYPE now prints in one batch
+instead of byte-by-byte, so a screenful that scrolls many lines
+touches VRAM once instead of once per line (v0.4.2 on the Dell:
+clean but ~1 s per TYPE screen). Colours and DEVICE font scales
+1-4 unchanged. Version 0.4.2: **ED/PIP/DUMP panic fix
 and large font** — PIP and DUMP now stream files in 4 KiB chunks
 instead of allocating a 512 KiB whole-file buffer against the
 program heap (the v0.4.1 Dell panic), ED caps files at 128 KiB
@@ -27,12 +46,15 @@ tail, search/rename/size/user wrappers, whole-file read/write).
 deliberately **deferred to other developers** for the processors
 they need to work on; CPM64 provides the system, BDOS, and
 program format, and the Rust cross-build is the toolchain.
-Hardware status, honestly — work in progress: v0.3.6 is
-hardware-proven (below), and STAT plus DEVICE console colours
-were verified on the Dell under v0.4.1 (2026-12-27); the
-v0.4.1 smooth-scrolling fix and the v0.4.2 ED/PIP/DUMP panic
-fixes and adjustable DEVICE font await Brett's hardware
-confirmation on the Dell. Version 0.3.6:
+Hardware status: **v0.4.3 is hardware-verified** on Brett's
+Dell (service tag GJBXNQ2, 2026-12-27) — BYE ACPI shutdown
+powered the machine off cleanly, the DEVICE console cursor
+works, scrolling is fast, and ED, PIP (file copy), DUMP,
+STAT, and DEVICE colours and adjustable font all work on the
+real machine. v0.3.6 was hardware-proven end to end the day
+before (below): USB boot, persistent A:, both keyboards,
+INSTALL onto the spare internal Toshiba, and booting from
+that disk with no stick present. Version 0.3.6:
 absent-COM1 detection — most modern laptops have no serial port, reads float to 0xFF, and the console's serial-first check entered a blocking receive that starved both USB and PS/2 keyboards (real Dell, v0.3.5: everything enumerated, nothing typed; QEMU has a real COM1 and hid it). The UART is now probed via its scratch register, ignored when absent, keyboards poll before serial, and the boot log prints COM1 present/absent. Version 0.3.5: USB keyboard input fixed on real hardware — the interrupt-IN report TRB is now queued only after SET_CONFIGURATION/SET_PROTOCOL (queueing it earlier let the device STALL the unconfigured endpoint, halting it in the xHC: enumerated and "ready" but never typed on a real Dell; QEMU NAKs instead), periodic endpoints carry Max ESIT Payload, error completions recover via Reset Endpoint + Set TR Dequeue + clear-halt, boot log prints keyboard endpoint/interval/protocol diagnostics, and the PS/2 controller is now initialised (port enable, translation, scanning) for internal laptop keyboards. Version 0.3.4: a tribute to Gary Kildall on the start screen, in this README, and in the on-disk README.TXT (see [Tribute](#tribute)). Version 0.3.3: USB enumeration powers every root port and waits for attach before scanning (after HCRST, Intel PCH ports come up unpowered, so v0.3.2 saw no connected devices on a real Dell), reset debounce + retry, and per-port boot diagnostics (legacy handoff outcome, USB2/USB3 port protocol map, CCS/PP port bitmaps, connected-port PORTSC, enumeration failure stage). Version 0.3.2 sized the xHCI DMA pool from controller capabilities (real controllers can demand up to 1023 scratchpad pages; the old fixed 256 KiB pool failed init with OutOfMemory on real hardware), capped enabled slots at 32, and printed slots/ports/scratchpads/DMA pool diagnostics. Version 0.3.1 added **BDOS function 100, get
 memory information** — a CPM64 extension (see
 [BDOS-entry ABI](#bdos-entry-abi-for-programs)) reporting total,
@@ -129,7 +151,7 @@ authorship in its banner/help (`HELP` or `?` as the argument).
 | `STAT` | Drive free/used space and file sizes (BDOS 101). | `STAT` · `STAT B:` · `STAT *.TXT` |
 | `DUMP` | Hex dump a file. | `DUMP HELLO.TXT` |
 | `ED` | Classic line editor, for fun and history. Create/edit text on-machine; keeps a `.BAK`. Commands: `#T` type all, `nT`, `nL`/`-nL` move, bare number go to line, `I` insert (^Z line ends), `nK` kill, `Ftext` find, `S/old/new/` substitute, `E` save+exit, `Q` quit, `H` help. | `ED NOTES.TXT` |
-| `DEVICE` | Show/set devices (the CP/M 3 name — no MS-DOS nod). Lists console/keyboard/LST/CON/NUL and drives; sets console colours from a named palette and font size (scale 1-4), persisted. | `DEVICE` · `DEVICE CONSOLE COLOR=GREEN ON BLACK` · `DEVICE CONSOLE FONT=2` (1-4; LARGE/NORMAL aliases) · `DEVICE CONSOLE RESET` |
+| `DEVICE` | Show/set devices (the CP/M 3 name — no MS-DOS nod). Lists console/keyboard/LST/CON/NUL and drives; sets console colours from a named palette, font size (scale 1-4), and cursor style (BLOCK/UNDERLINE/OFF), persisted. | `DEVICE` · `DEVICE CONSOLE COLOR=GREEN ON BLACK` · `DEVICE CONSOLE FONT=2` (1-4; LARGE/NORMAL aliases) · `DEVICE CONSOLE CURSOR=UNDERLINE` · `DEVICE CONSOLE RESET` |
 
 Colours: BLACK BLUE GREEN CYAN RED MAGENTA BROWN WHITE GRAY
 BRIGHTBLUE BRIGHTGREEN BRIGHTCYAN BRIGHTRED BRIGHTMAGENTA YELLOW
@@ -138,7 +160,7 @@ screen at once and clears with the new background.
 
 ### DEVICE.CFG
 
-`DEVICE` persists colours and font size in **`A:DEVICE.CFG`** — plain text,
+`DEVICE` persists colours, font size, and cursor style in **`A:DEVICE.CFG`** — plain text,
 easy to read, understand, and edit (ED can edit it on-machine);
 applied at boot before the banner. `#` lines are comments,
 settings are simple `KEY=VALUE` lines, defaults are documented
@@ -146,7 +168,7 @@ in the file itself, and the parser is forgiving: case and spaces
 do not matter, unknown lines are ignored with a warning (shown
 by `DEVICE`), never a failure. When `DEVICE` rewrites the file
 it preserves your comments and other lines, changing only the
-colour/font values in place. `DEVICE CONSOLE RESET` removes it.
+colour/font/cursor values in place. `DEVICE CONSOLE RESET` removes it.
 
 ```
 # CPM64 device configuration
@@ -159,12 +181,15 @@ colour/font values in place. `DEVICE CONSOLE RESET` removes it.
 # BROWN WHITE GRAY BRIGHTBLUE BRIGHTGREEN BRIGHTCYAN
 # BRIGHTRED BRIGHTMAGENTA YELLOW BRIGHTWHITE AMBER PHOSPHOR
 # Defaults if a line is missing: FOREGROUND=BRIGHTWHITE,
-# BACKGROUND=BLACK (white on black), FONT=1.
+# BACKGROUND=BLACK (white on black), FONT=1, CURSOR=BLOCK.
 # Console font size: CONSOLE.FONT=1 to 4 (glyph scale;
 # 1 normal, 2 large, 3 and 4 bigger, fewer cols/rows).
+# Cursor style: CONSOLE.CURSOR=BLOCK (blinking block),
+# UNDERLINE, or OFF.
 CONSOLE.FOREGROUND=GREEN
 CONSOLE.BACKGROUND=BLACK
 CONSOLE.FONT=2
+CONSOLE.CURSOR=BLOCK
 ```
 
 
@@ -774,7 +799,12 @@ command (rescan) and take the next free letters.
 * SUBMIT batch files (CCP command queue) — next transient work.
 * USER-area file isolation (separate namespaces per user
   number 0–15; today `USER n` sets the number only — see
-  Known limitations).
+  Known limitations). Parked for now at Brett's direction.
+* **CPM64N (later):** a network version — Ethernet driver
+  (Intel e1000/igb family first), then the TCP/IP stack in
+  layers (ARP/IP/ICMP, UDP, TCP, DHCP/DNS) with network
+  calls for programs and DEVICE showing the network device.
+  Deliberately later: CPM64 solid first.
 
 * Ring 3 + real syscalls (user/supervisor separation).
 * IDT and interrupts (timer, keyboard IRQ, ATA IRQ).

@@ -5,7 +5,8 @@
 //! makes a modern laptop (no PS/2) usable.
 
 use bdos::Console;
-use bios::{FramebufferConsole, KeyEvent, KeyboardState, Ps2Keyboard, Serial};
+use bios::timing::{elapsed_ms, rdtsc};
+use bios::{CursorStyle, FramebufferConsole, KeyEvent, KeyboardState, Ps2Keyboard, Serial};
 
 pub struct DualConsole {
     serial: Serial,
@@ -47,7 +48,17 @@ impl Console for DualConsole {
     /// Blocking read. Polls serial, USB keyboard, then PS/2.
     /// Translates key events to bytes (Enter -> CR, Backspace -> 0x08).
     fn read_char(&mut self) -> u8 {
+        // Cursor solid on entry, then blink ~530 ms per phase from
+        // the poll loop (TSC; no timer interrupts in this kernel).
+        // One cell repaint per toggle; output paths erase/repaint
+        // themselves, so blinking never slows printing.
+        self.fb.show_cursor();
+        let mut blink_start = rdtsc();
         loop {
+            if elapsed_ms(blink_start, 530) {
+                self.fb.tick_cursor();
+                blink_start = rdtsc();
+            }
             // Keyboards first: serial is a test/debug path, and an
             // absent UART must never starve real keyboards (v0.3.5
             // Dell: floating COM1 status blocked here forever).
@@ -122,4 +133,15 @@ impl Console for DualConsole {
     fn font_scale(&mut self) -> u32 {
         self.fb.font_scale() as u32
     }
+    fn set_cursor_style(&mut self, code: u32) -> bool {
+        match CursorStyle::from_code(code) {
+            Some(style) => { self.fb.set_cursor_style(style); true }
+            None => false,
+        }
+    }
+    fn cursor_style(&mut self) -> u32 {
+        self.fb.cursor_style().code()
+    }
+    fn show_cursor(&mut self) { self.fb.show_cursor(); }
+    fn tick_cursor(&mut self) { self.fb.tick_cursor(); }
 }

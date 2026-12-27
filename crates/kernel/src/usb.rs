@@ -321,3 +321,19 @@ pub fn raw_write_sectors(
         .storage_write_sectors(&device, lba, buf)
         .map_err(|_| RawDiskError::Io(0))
 }
+
+/// Flush one USB storage LUN's write cache (shutdown sync).
+pub fn sync_storage(slot: u8, lun: u8) {
+    if let Some(device) = find_storage(slot, lun) {
+        if let Some(controller) = USB.lock().as_mut() {
+            let _ = controller.storage_sync(&device);
+        }
+    }
+}
+
+/// Flush every known USB storage LUN (shutdown sync).
+pub fn sync_all_storage() {
+    for device in known_storage() {
+        sync_storage(device.slot_id, device.lun);
+    }
+}

@@ -2,7 +2,7 @@
 //!
 //! The BDOS implements CP/M 2.2 functions 0-37, plus CPM64
 //! extension functions 100 (memory information), 101 (drive
-//! information, for STAT) and 102 (console colours/font, for DEVICE).
+//! information, for STAT) and 102 (console colours/font/cursor, for DEVICE).
 //! It works against a
 //! [`cpmfs::CpmFs`] filesystem (backed by any [`cpmfs::Disk`]) and a
 //! [`Console`] trait (implemented by the kernel's dual console).
@@ -71,6 +71,14 @@ pub trait Console {
     fn set_font_scale(&mut self, _scale: u32) -> bool { false }
     /// Current glyph scale.
     fn font_scale(&mut self) -> u32 { 1 }
+    /// Set cursor style code (0 block, 1 underline, 2 off).
+    fn set_cursor_style(&mut self, _code: u32) -> bool { false }
+    /// Current cursor style code.
+    fn cursor_style(&mut self) -> u32 { 0 }
+    /// Show cursor solid (entering input wait; blink restarts).
+    fn show_cursor(&mut self) {}
+    /// Toggle cursor blink phase (input poll loop timer).
+    fn tick_cursor(&mut self) {}
 }
 
 /// What the BDOS asks the caller to do after a dispatch.
@@ -123,22 +131,25 @@ pub const FUNC_GET_DRIVE_INFO: u8 = 101;
 pub const DRIVE_INFO_VERSION: u32 = 1;
 pub const DRIVE_INFO_SIZE: u32 = 64;
 
-/// BDOS function 102 (CPM64 extension): console colours/font for DEVICE.
-/// Parameter block: 0 u32 size, 4 u32 version, 8 u8 op
-/// (0=get, 1=set colours, 2=reset white-on-black+normal font,
-/// 3=clear screen, 4=set font scale from offset 20),
-/// 12 u32 fg (0xRRGGBB), 16 u32 bg, 20 u32 font scale (1..4).
-/// On return fg/bg/scale hold values now in effect. Size 32. A=0/HL=version on success,
+/// BDOS function 102 (CPM64 extension): console colours/font/cursor
+/// for DEVICE. Parameter block: 0 u32 size, 4 u32 version, 8 u8 op
+/// (0=get, 1=set colours, 2=reset white-on-black+normal font+block
+/// cursor, 3=clear screen, 4=set font scale from offset 20,
+/// 5=set cursor style from offset 24: 0 block, 1 underline, 2 off),
+/// 12 u32 fg (0xRRGGBB), 16 u32 bg, 20 u32 font scale (1..4),
+/// 24 u32 cursor style. On return fg/bg/scale/cursor hold values
+/// now in effect. Size 32. A=0/HL=version on success,
 /// A=0xFF/HL=required size on bad capacity, A=0xFE if the console
 /// cannot do colours.
 pub const FUNC_CONSOLE_COLORS: u8 = 102;
-pub const CONSOLE_COLORS_VERSION: u32 = 2;
+pub const CONSOLE_COLORS_VERSION: u32 = 3;
 pub const CONSOLE_COLORS_SIZE: u32 = 32;
 pub const CONSOLE_OP_GET: u8 = 0;
 pub const CONSOLE_OP_SET: u8 = 1;
 pub const CONSOLE_OP_RESET: u8 = 2;
 pub const CONSOLE_OP_CLEAR: u8 = 3;
 pub const CONSOLE_OP_SET_FONT: u8 = 4;
+pub const CONSOLE_OP_SET_CURSOR: u8 = 5;
 
 /// Memory information returned by BDOS function 100
 /// ([`FUNC_GET_MEMORY_INFO`], a CPM64 extension).
@@ -1457,10 +1468,15 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
             CONSOLE_OP_RESET => {
                 ok = self.console.set_console_colors(0xFFFFFF, 0x000000);
                 ok = (self.console.font_scale() == 1 || self.console.set_font_scale(1)) && ok;
+                ok = (self.console.cursor_style() == 0 || self.console.set_cursor_style(0)) && ok;
             }
             CONSOLE_OP_SET_FONT => {
                 let scale = self.read_block_u32(addr, 20);
                 ok = (1..=4).contains(&scale) && self.console.set_font_scale(scale);
+            }
+            CONSOLE_OP_SET_CURSOR => {
+                let code = self.read_block_u32(addr, 24);
+                ok = code <= 2 && self.console.set_cursor_style(code);
             }
             CONSOLE_OP_CLEAR => {
                 self.console.clear_screen();
@@ -1475,6 +1491,7 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         b[12..16].copy_from_slice(&fg.to_le_bytes());
         b[16..20].copy_from_slice(&bg.to_le_bytes());
         b[20..24].copy_from_slice(&self.console.font_scale().to_le_bytes());
+        b[24..28].copy_from_slice(&self.console.cursor_style().to_le_bytes());
         self.write_block(addr, &b);
         if ok {
             (0, CONSOLE_COLORS_VERSION)
@@ -2212,6 +2229,17 @@ mod tests {
         mem[0x2000..0x2004].copy_from_slice(&CONSOLE_COLORS_SIZE.to_le_bytes());
         mem[0x2008] = CONSOLE_OP_SET;
         mem[0x200C..0x2010].copy_from_slice(&0x00AA00u32.to_le_bytes());
+        assert_eq!(bdos.dispatch(FUNC_CONSOLE_COLORS, 0x2000).a, 0xFE);
+        // Cursor: get reports block (0) by default; set fails here.
+        mem[0x2000..0x2004].copy_from_slice(&CONSOLE_COLORS_SIZE.to_le_bytes());
+        mem[0x2008] = CONSOLE_OP_GET;
+        assert_eq!(bdos.dispatch(FUNC_CONSOLE_COLORS, 0x2000).a, 0);
+        assert_eq!(u32::from_le_bytes(mem[0x2018..0x201C].try_into().unwrap()), 0);
+        mem[0x2000..0x2004].copy_from_slice(&CONSOLE_COLORS_SIZE.to_le_bytes());
+        mem[0x2008] = CONSOLE_OP_SET_CURSOR;
+        mem[0x2018..0x201C].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(bdos.dispatch(FUNC_CONSOLE_COLORS, 0x2000).a, 0xFE);
+        mem[0x2018..0x201C].copy_from_slice(&9u32.to_le_bytes());
         assert_eq!(bdos.dispatch(FUNC_CONSOLE_COLORS, 0x2000).a, 0xFE);
     }
 }

@@ -290,8 +290,42 @@ pub enum DeviceCommand {
     SetColor { fg: Option<NamedColor>, bg: Option<NamedColor> },
     /// DEVICE CONSOLE FONT=1..4 (glyph scale; LARGE=2, NORMAL=1).
     SetFont { scale: u32 },
-    /// DEVICE CONSOLE RESET — white on black, normal font, config removed.
+    /// DEVICE CONSOLE CURSOR=BLOCK/UNDERLINE/OFF.
+    SetCursor { style: CursorStyle },
+    /// DEVICE CONSOLE RESET — white on black, normal font,
+    /// block cursor, config removed.
     Reset,
+}
+
+/// Console cursor style (DEVICE / DEVICE.CFG CONSOLE.CURSOR).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CursorStyle {
+    #[default]
+    Block,
+    Underline,
+    Off,
+}
+
+impl CursorStyle {
+    pub fn code(self) -> u32 {
+        match self { CursorStyle::Block => 0, CursorStyle::Underline => 1, CursorStyle::Off => 2 }
+    }
+    pub fn from_code(code: u32) -> Option<Self> {
+        match code { 0 => Some(CursorStyle::Block), 1 => Some(CursorStyle::Underline), 2 => Some(CursorStyle::Off), _ => None }
+    }
+    pub fn name(self) -> &'static str {
+        match self { CursorStyle::Block => "BLOCK", CursorStyle::Underline => "UNDERLINE", CursorStyle::Off => "OFF" }
+    }
+}
+
+/// Parse BLOCK / UNDERLINE (also LINE) / OFF (also NONE).
+pub fn parse_cursor_style(s: &str) -> Option<CursorStyle> {
+    match s.trim().to_ascii_uppercase().as_str() {
+        "BLOCK" => Some(CursorStyle::Block),
+        "UNDERLINE" | "LINE" => Some(CursorStyle::Underline),
+        "OFF" | "NONE" => Some(CursorStyle::Off),
+        _ => None,
+    }
 }
 
 /// Font scale 1..=4, or aliases NORMAL=1, LARGE/BIG=2 (also 1X..4X).
@@ -333,6 +367,9 @@ pub fn parse_device(args: &str) -> Option<DeviceCommand> {
     if let Some(spec) = joined.strip_prefix("FONT=") {
         return parse_font_scale(spec.trim()).map(|scale| DeviceCommand::SetFont { scale });
     }
+    if let Some(spec) = joined.strip_prefix("CURSOR=") {
+        return parse_cursor_style(spec.trim()).map(|style| DeviceCommand::SetCursor { style });
+    }
     // COLOR=<fg> [ON <bg>]  |  COLOR=ON <bg>  |  COLOR=<fg>
     let spec = joined.strip_prefix("COLOR=")?.trim();
     if spec.is_empty() {
@@ -370,10 +407,11 @@ pub fn parse_device(args: &str) -> Option<DeviceCommand> {
 
 /// The default DEVICE.CFG, fully commented. DEVICE writes this
 /// (with the chosen colours filled in) when no config exists yet.
-pub fn format_device_cfg(fg: u32, bg: u32, font_scale: u32) -> String {
+pub fn format_device_cfg(fg: u32, bg: u32, font_scale: u32, cursor: CursorStyle) -> String {
     let fg_name = color_name(fg).unwrap_or("BRIGHTWHITE");
     let bg_name = color_name(bg).unwrap_or("BLACK");
     let font_name = font_scale.clamp(1, 4);
+    let cursor_name = cursor.name();
     alloc::format!(
         "# CPM64 device configuration\r\n\
          # Written by DEVICE; edit freely with ED, then reboot.\r\n\
@@ -385,12 +423,15 @@ pub fn format_device_cfg(fg: u32, bg: u32, font_scale: u32) -> String {
          # BROWN WHITE GRAY BRIGHTBLUE BRIGHTGREEN BRIGHTCYAN\r\n\
          # BRIGHTRED BRIGHTMAGENTA YELLOW BRIGHTWHITE AMBER PHOSPHOR\r\n\
          # Defaults if a line is missing: FOREGROUND=BRIGHTWHITE,\r\n\
-         # BACKGROUND=BLACK (white on black), FONT=1.\r\n\
+         # BACKGROUND=BLACK (white on black), FONT=1, CURSOR=BLOCK.\r\n\
          # Console font size: CONSOLE.FONT=1 to 4 (glyph scale;\r\n\
          # 1 normal, 2 large, 3 and 4 bigger, fewer cols/rows).\r\n\
+         # Cursor style: CONSOLE.CURSOR=BLOCK (blinking block),\r\n\
+         # UNDERLINE, or OFF.\r\n\
          CONSOLE.FOREGROUND={fg_name}\r\n\
          CONSOLE.BACKGROUND={bg_name}\r\n\
-         CONSOLE.FONT={font_name}\r\n"
+         CONSOLE.FONT={font_name}\r\n\
+         CONSOLE.CURSOR={cursor_name}\r\n"
     )
 }
 
@@ -402,12 +443,14 @@ pub struct DeviceCfg {
     pub bg: u32,
     /// CONSOLE.FONT=1..4 glyph scale; default 1.
     pub font_scale: u32,
+    /// CONSOLE.CURSOR=BLOCK/UNDERLINE/OFF; default BLOCK.
+    pub cursor: CursorStyle,
     pub warnings: Vec<String>,
 }
 
 /// Parse DEVICE.CFG text. Forgiving by design (see above).
 pub fn parse_device_cfg(text: &str) -> DeviceCfg {
-    let mut cfg = DeviceCfg { fg: DEFAULT_FG, bg: DEFAULT_BG, font_scale: 1, warnings: Vec::new() };
+    let mut cfg = DeviceCfg { fg: DEFAULT_FG, bg: DEFAULT_BG, font_scale: 1, cursor: CursorStyle::Block, warnings: Vec::new() };
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim().trim_end_matches('\u{1a}').trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -440,7 +483,19 @@ pub fn parse_device_cfg(text: &str) -> DeviceCfg {
             key_norm.as_str(),
             "CONSOLE.FONT" | "CONSOLE_FONT" | "FONT" | "CONSOLE.FONT_SIZE" | "FONT_SIZE"
         );
-        if is_font {
+        let is_cursor = matches!(
+            key_norm.as_str(),
+            "CONSOLE.CURSOR" | "CONSOLE_CURSOR" | "CURSOR"
+        );
+        if is_cursor {
+            match parse_cursor_style(value) {
+                Some(style) => cfg.cursor = style,
+                None => cfg.warnings.push(alloc::format!(
+                    "DEVICE.CFG line {} ignored (unknown cursor '{value}'; use BLOCK, UNDERLINE or OFF)",
+                    i + 1
+                )),
+            }
+        } else if is_font {
             match parse_font_scale(value) {
                 Some(scale) => cfg.font_scale = scale,
                 None => cfg.warnings.push(alloc::format!(
@@ -473,17 +528,19 @@ pub fn parse_device_cfg(text: &str) -> DeviceCfg {
 /// BACKGROUND values change in place. Missing keys are appended
 /// (with a short comment). With no existing file, writes the
 /// fully commented default.
-pub fn rewrite_device_cfg(existing: Option<&str>, fg: u32, bg: u32, font_scale: u32) -> String {
+pub fn rewrite_device_cfg(existing: Option<&str>, fg: u32, bg: u32, font_scale: u32, cursor: CursorStyle) -> String {
     let Some(existing) = existing.filter(|t| !t.trim().is_empty()) else {
-        return format_device_cfg(fg, bg, font_scale);
+        return format_device_cfg(fg, bg, font_scale, cursor);
     };
     let fg_name = color_name(fg).unwrap_or("BRIGHTWHITE");
     let bg_name = color_name(bg).unwrap_or("BLACK");
     let mut out = String::new();
     let font_name = font_scale.clamp(1, 4);
+    let cursor_name = cursor.name();
     let mut seen_fg = false;
     let mut seen_bg = false;
     let mut seen_font = false;
+    let mut seen_cursor = false;
     for raw in existing.lines() {
         let line = raw.trim_end_matches('\u{1a}');
         let trimmed = line.trim();
@@ -513,6 +570,13 @@ pub fn rewrite_device_cfg(existing: Option<&str>, fg: u32, bg: u32, font_scale: 
                     out.push_str(&alloc::format!("CONSOLE.FONT={font_name}\r\n"));
                     seen_font = true;
                     replaced = true;
+                } else if matches!(
+                    key_norm.as_str(),
+                    "CONSOLE.CURSOR" | "CONSOLE_CURSOR" | "CURSOR"
+                ) {
+                    out.push_str(&alloc::format!("CONSOLE.CURSOR={cursor_name}\r\n"));
+                    seen_cursor = true;
+                    replaced = true;
                 }
             }
         }
@@ -532,6 +596,10 @@ pub fn rewrite_device_cfg(existing: Option<&str>, fg: u32, bg: u32, font_scale: 
     if !seen_font {
         out.push_str("# Console font size 1 to 4 (added by DEVICE)\r\n");
         out.push_str(&alloc::format!("CONSOLE.FONT={font_name}\r\n"));
+    }
+    if !seen_cursor {
+        out.push_str("# Cursor style BLOCK, UNDERLINE or OFF (added by DEVICE)\r\n");
+        out.push_str(&alloc::format!("CONSOLE.CURSOR={cursor_name}\r\n"));
     }
     out
 }
@@ -871,16 +939,21 @@ mod tests {
         assert!(parse_device("CONSOLE FONT=5").is_none());
         assert!(parse_device("CONSOLE FONT=0").is_none());
         assert!(parse_device("CONSOLE FONT=HUGE").is_none());
+        assert_eq!(parse_device("CONSOLE CURSOR=BLOCK").unwrap(), DeviceCommand::SetCursor { style: CursorStyle::Block });
+        assert_eq!(parse_device("console cursor=underline").unwrap(), DeviceCommand::SetCursor { style: CursorStyle::Underline });
+        assert_eq!(parse_device("CONSOLE CURSOR=OFF").unwrap(), DeviceCommand::SetCursor { style: CursorStyle::Off });
+        assert!(parse_device("CONSOLE CURSOR=ROUND").is_none());
     }
 
     #[test]
     fn device_cfg_roundtrip() {
-        let cfg = format_device_cfg(0x00AA00, 0x000000, 3);
+        let cfg = format_device_cfg(0x00AA00, 0x000000, 3, CursorStyle::Underline);
         assert!(cfg.contains("# CPM64 device configuration"));
         assert!(cfg.contains("CONSOLE.FOREGROUND=GREEN"));
         assert!(cfg.contains("CONSOLE.FONT=3"));
+        assert!(cfg.contains("CONSOLE.CURSOR=UNDERLINE"));
         let parsed = parse_device_cfg(&cfg);
-        assert_eq!((parsed.fg, parsed.bg, parsed.font_scale), (0x00AA00, 0x000000, 3));
+        assert_eq!((parsed.fg, parsed.bg, parsed.font_scale, parsed.cursor), (0x00AA00, 0x000000, 3, CursorStyle::Underline));
         assert!(parsed.warnings.is_empty());
         let parsed = parse_device_cfg("");
         assert_eq!((parsed.fg, parsed.bg), (DEFAULT_FG, DEFAULT_BG));
@@ -896,14 +969,15 @@ mod tests {
     #[test]
     fn device_cfg_rewrite_preserves_comments() {
         let existing = "# my colours, do not lose this\nCONSOLE.FOREGROUND=GREEN\n# bg below\n";
-        let out = rewrite_device_cfg(Some(existing), 0xFFB000, 0x0000AA, 4);
+        let out = rewrite_device_cfg(Some(existing), 0xFFB000, 0x0000AA, 4, CursorStyle::Off);
         assert!(out.contains("# my colours, do not lose this"));
         assert!(out.contains("CONSOLE.FOREGROUND=AMBER"));
         assert!(out.contains("# bg below"));
         assert!(out.contains("CONSOLE.BACKGROUND=BLUE"));
         assert!(out.contains("CONSOLE.FONT=4"));
+        assert!(out.contains("CONSOLE.CURSOR=OFF"));
         assert_eq!(parse_device_cfg(&out).warnings.len(), 0);
-        let fresh = rewrite_device_cfg(None, 0x00AA00, 0, 1);
+        let fresh = rewrite_device_cfg(None, 0x00AA00, 0, 1, CursorStyle::Block);
         assert!(fresh.contains("CONSOLE.FOREGROUND=GREEN"));
     }
 

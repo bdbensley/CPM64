@@ -1,4 +1,4 @@
-CPM64 disk image (v0.4.2)
+CPM64 disk image (v0.4.3)
 ==================================
 
 This disk was built by mkdisk for the bare-metal 64-bit CP/M
@@ -29,11 +29,18 @@ Files on this disk:
   STAT       - drive free/used and file sizes: STAT, STAT *.TXT
   DUMP       - hex dump: DUMP HELLO.TXT
   ED         - classic line editor: ED NOTES.TXT (H for help)
-  DEVICE     - devices, console colours and font size:
+  DEVICE     - devices, console colours, font size, cursor:
                DEVICE CONSOLE COLOR=GREEN ON BLACK
                DEVICE CONSOLE FONT=2 (size 1 to 4; LARGE=2)
+               DEVICE CONSOLE CURSOR=BLOCK (UNDERLINE/OFF)
                DEVICE CONSOLE RESET
   DEVICE.CFG - created by DEVICE on A:; plain text, edit with ED
+
+Shutdown: type BYE or SHUTDOWN. Drives are synced, then the
+machine powers itself off (ACPI) or says it is safe to switch
+off. Writes reach the disk as they happen (no write cache),
+so switching off at the A> prompt is safe too -- just avoid
+powering off in the middle of a write or INSTALL.
 
 Note: USER n sets the user number (STAT shows it), but
 user-area file isolation is not yet implemented: all files

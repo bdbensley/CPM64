@@ -80,6 +80,11 @@ where
 /// and after anything that allocates frames (program runs, USB
 /// rescans); heap figures are read live at dispatch time.
 static MEM_TOTAL_USABLE: AtomicU64 = AtomicU64::new(0);
+/// ACPI RSDP physical address from the bootloader (0 = none),
+/// kept for BYE/SHUTDOWN power-off.
+pub static RSDP_PHYS: AtomicU64 = AtomicU64::new(0);
+/// Physical-memory offset, kept for ACPI table access at shutdown.
+pub static PHYS_OFFSET: AtomicU64 = AtomicU64::new(0);
 static MEM_ALLOCATOR_RAM: AtomicU64 = AtomicU64::new(0);
 static MEM_FREE_ESTIMATE: AtomicU64 = AtomicU64::new(0);
 
@@ -156,6 +161,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         .physical_memory_offset
         .into_option()
         .expect("bootloader did not map physical memory");
+    RSDP_PHYS.store(boot_info.rsdp_addr.into_option().unwrap_or(0), Ordering::Relaxed);
+    PHYS_OFFSET.store(phys_mem_offset, Ordering::Relaxed);
     let mut frame_allocator = BootFrameAllocator::new(&boot_info.memory_regions);
     unsafe {
         // 32 MiB heap. The CP/M disks on ATA are not heap, but each
@@ -281,7 +288,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         );
     });
 
-    // ---- DEVICE.CFG: apply saved console colours/font, if present ----
+    // ---- DEVICE.CFG: apply saved console colours/font/cursor ----
     // Plain-text config on A: (see DEVICE). Forgiving parse:
     // unknown lines are ignored; colours apply before the banner.
     bdos_lock(|bdos| {
@@ -296,13 +303,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 let cfg = cpm64_util::parse_device_cfg(&text);
                 bdos.console.set_console_colors(cfg.fg, cfg.bg);
                 bdos.console.set_font_scale(cfg.font_scale);
+                bdos.console.set_cursor_style(cfg.cursor.code());
             }
         }
     });
 
     // ---- Banner (via the BDOS) ----
     let banner = alloc::format!(
-        "\r\nCPM64 v{} -- native 64-bit CP/M\r\nIn tribute to Gary Kildall (1942-1994), creator of CP/M.\r\n(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, USB to rescan USB, INSTALL to install on an internal disk. Transients: PIP STAT DUMP ED DEVICE HELLO MEMINFO.\r\n",
+        "\r\nCPM64 v{} -- native 64-bit CP/M\r\nIn tribute to Gary Kildall (1942-1994), creator of CP/M.\r\n(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, USB to rescan USB, INSTALL to install on an internal disk, BYE to shut down. Transients: PIP STAT DUMP ED DEVICE HELLO MEMINFO.\r\n",
         bdos::OS_VERSION
     );
     bdos_lock(|bdos| {
@@ -311,7 +319,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         }
     });
 
-    // ---- CCP loop (never returns; BYE shuts QEMU down) ----
+    // ---- CCP loop (never returns; BYE/SHUTDOWN powers off) ----
     let system = KernelSystem::new(&mut mapper, &mut frame_allocator, phys_mem_offset);
     let mut ccp = ccp::Ccp::new(system);
     ccp.run();

@@ -851,31 +851,34 @@ pub const FUNC_CONSOLE_COLORS: u64 = 102;
 pub const CONSOLE_COLORS_SIZE: u32 = 32;
 
 fn console_colors_op(op: u8, fg: u32, bg: u32) -> Option<(u32, u32)> {
-    console_op(op, fg, bg, 0).map(|(fg, bg, _)| (fg, bg))
+    console_op(op, fg, bg, 0, 0).map(|(fg, bg, _, _)| (fg, bg))
 }
 
-fn console_op(op: u8, fg: u32, bg: u32, font_scale: u32) -> Option<(u32, u32, u32)> {
+/// Returns (fg, bg, font scale, cursor style code) now in effect.
+fn console_op(op: u8, fg: u32, bg: u32, font_scale: u32, cursor: u32)
+    -> Option<(u32, u32, u32, u32)> {
     let mut block = [0u8; CONSOLE_COLORS_SIZE as usize];
     block[0..4].copy_from_slice(&CONSOLE_COLORS_SIZE.to_le_bytes());
     block[8] = op;
     block[12..16].copy_from_slice(&fg.to_le_bytes());
     block[16..20].copy_from_slice(&bg.to_le_bytes());
     block[20..24].copy_from_slice(&font_scale.to_le_bytes());
+    block[24..28].copy_from_slice(&cursor.to_le_bytes());
     if result_a(bdos(FUNC_CONSOLE_COLORS, block.as_mut_ptr() as u64, 0)) != 0 {
         return None;
     }
     let u32_at = |o: usize| u32::from_le_bytes(block[o..o + 4].try_into().unwrap());
-    Some((u32_at(12), u32_at(16), u32_at(20)))
+    Some((u32_at(12), u32_at(16), u32_at(20), u32_at(24)))
 }
 
 /// Current font scale (1..=4).
 pub fn get_font_scale() -> Option<u32> {
-    console_op(0, 0, 0, 0).map(|(_, _, s)| s.clamp(1, 4))
+    console_op(0, 0, 0, 0, 0).map(|(_, _, s, _)| s.clamp(1, 4))
 }
 
 /// Set font scale (1..=4); returns scale in effect.
 pub fn set_font_scale(scale: u32) -> Option<u32> {
-    console_op(4, 0, 0, scale).map(|(_, _, s)| s)
+    console_op(4, 0, 0, scale, 0).map(|(_, _, s, _)| s)
 }
 
 /// Current console colours (fg, bg) 0xRRGGBB.
@@ -888,7 +891,22 @@ pub fn set_console_colors(fg: u32, bg: u32) -> Option<(u32, u32)> {
     console_colors_op(1, fg, bg)
 }
 
-/// Reset console colours to white on black and font to normal.
+/// Cursor style codes (BDOS 102 op 5).
+pub const CURSOR_BLOCK: u32 = 0;
+pub const CURSOR_UNDERLINE: u32 = 1;
+pub const CURSOR_OFF: u32 = 2;
+
+/// Current cursor style code (0 block, 1 underline, 2 off).
+pub fn get_cursor_style() -> Option<u32> {
+    console_op(0, 0, 0, 0, 0).map(|(_, _, _, c)| c.min(2))
+}
+
+/// Set cursor style code; returns code in effect.
+pub fn set_cursor_style(code: u32) -> Option<u32> {
+    console_op(5, 0, 0, 0, code).map(|(_, _, _, c)| c)
+}
+
+/// Reset console colours to white on black, font normal, cursor block.
 pub fn reset_console_colors() -> Option<(u32, u32)> {
     console_colors_op(2, 0, 0)
 }
