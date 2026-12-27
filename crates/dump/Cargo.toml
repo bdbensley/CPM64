@@ -1,6 +1,6 @@
 [package]
 name = "dump"
-version = "0.4.0"
+version = "0.4.2"
 edition = "2021"
 description = "CPM64 transient command: DUMP"
 

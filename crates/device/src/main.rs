@@ -18,7 +18,7 @@ fn cfg_spec() -> Filespec {
 }
 
 fn read_cfg() -> Option<String> {
-    let mut buf = alloc::vec![0u8; 8192];
+    let mut buf = alloc::vec![0u8; 16384];
     let n = read_file(&cfg_spec(), &mut buf)?;
     Some(String::from_utf8_lossy(&buf[..n]).into_owned())
 }
@@ -37,6 +37,8 @@ fn show_all() {
     print_str(&color_label(fg));
     print_str(" on ");
     print_str(&color_label(bg));
+    print_str(", font ");
+    print_u64(get_font_scale().unwrap_or(1) as u64);
     print_str("\r\n");
     print_str("KEYBOARD USB HID / PS/2 (input)\r\n");
     print_str("LST      list device (serial)\r\n");
@@ -63,7 +65,7 @@ fn show_all() {
                 print_str("\r\n");
             }
         }
-        None => print_str("Config: none (defaults white on black)\r\n"),
+        None => print_str("Config: none (defaults white on black, font 1)\r\n"),
     }
     print_str("\r\nSet colours: DEVICE CONSOLE COLOR=GREEN ON BLACK\r\n");
     print_str("             DEVICE CONSOLE COLOR=AMBER\r\n");
@@ -75,6 +77,19 @@ fn show_all() {
     print_str("\r\n");
 }
 
+fn persist(fg: u32, bg: u32, font_scale: u32) -> bool {
+    let existing = read_cfg();
+    if let Some(text) = &existing {
+        for w in &parse_device_cfg(text).warnings {
+            print_str("warning: ");
+            print_str(w);
+            print_str("\r\n");
+        }
+    }
+    let cfg_text = rewrite_device_cfg(existing.as_deref(), fg, bg, font_scale);
+    write_file(&cfg_spec(), cfg_text.as_bytes())
+}
+
 #[no_mangle]
 pub extern "C" fn main() -> i32 {
     let mut arg_buf = [0u8; 128];
@@ -84,6 +99,12 @@ pub extern "C" fn main() -> i32 {
     if arg_str == "?" || arg_str.eq_ignore_ascii_case("HELP") {
         show_all();
         return 0;
+    }
+    let upper: String = arg_str.chars().map(|c| c.to_ascii_uppercase()).collect();
+    if upper.contains("FONT=") && parse_device(arg_str).is_none() {
+        print_str("DEVICE: font size must be 1 to 4 (NORMAL=1, LARGE=2).\r\n");
+        print_str("Try: DEVICE CONSOLE FONT=2\r\n");
+        return 1;
     }
     match parse_device(arg_str) {
         Some(DeviceCommand::List(None)) => {
@@ -111,17 +132,7 @@ pub extern "C" fn main() -> i32 {
                 return 1;
             }
             clear_screen();
-            // Persist, preserving comments in an existing config.
-            let existing = read_cfg();
-            if let Some(text) = &existing {
-                for w in &parse_device_cfg(text).warnings {
-                    print_str("warning: ");
-                    print_str(w);
-                    print_str("\r\n");
-                }
-            }
-            let cfg_text = rewrite_device_cfg(existing.as_deref(), new_fg, new_bg);
-            if write_file(&cfg_spec(), cfg_text.as_bytes()) {
+            if persist(new_fg, new_bg, get_font_scale().unwrap_or(1)) {
                 print_str("Console colour ");
                 print_str(&color_label(new_fg));
                 print_str(" on ");
@@ -133,12 +144,29 @@ pub extern "C" fn main() -> i32 {
                 1
             }
         }
+        Some(DeviceCommand::SetFont { scale }) => {
+            if set_font_scale(scale).is_none() {
+                print_str("DEVICE: console cannot set font size\r\n");
+                return 1;
+            }
+            clear_screen();
+            let (fg, bg) = get_console_colors().unwrap_or((DEFAULT_FG, DEFAULT_BG));
+            if persist(fg, bg, scale) {
+                print_str("Console font ");
+                print_u64(scale as u64);
+                print_str(", saved to A:DEVICE.CFG\r\n");
+                0
+            } else {
+                print_str("DEVICE: font set, but cannot write A:DEVICE.CFG\r\n");
+                1
+            }
+        }
         Some(DeviceCommand::Reset) => {
             let _ = reset_console_colors();
             clear_screen();
             let mut fcb = Fcb::from_filespec(&cfg_spec());
             let _ = fcb.delete();
-            print_str("Console reset to white on black; A:DEVICE.CFG removed\r\n");
+            print_str("Console reset to white on black, font 1; A:DEVICE.CFG removed\r\n");
             0
         }
         None => {

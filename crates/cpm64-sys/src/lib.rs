@@ -656,6 +656,109 @@ pub fn read_file(spec: &cpm64_util::Filespec, buf: &mut [u8]) -> Option<usize> {
     Some(total)
 }
 
+/// Streaming file reader: sequential records through a 128-byte
+/// DMA buffer, no whole-file allocation. Transients must use this
+/// (or FileWriter) instead of allocating file-sized buffers — the
+/// program heap is finite and an oversized alloc panics.
+pub struct FileReader {
+    fcb: Fcb,
+    dma: [u8; 128],
+    pos: usize,
+    len: usize,
+    eof: bool,
+}
+
+impl FileReader {
+    pub fn open(spec: &cpm64_util::Filespec) -> Option<FileReader> {
+        let mut fcb = Fcb::from_filespec(spec);
+        if !fcb.open() {
+            return None;
+        }
+        Some(FileReader { fcb, dma: [0; 128], pos: 0, len: 0, eof: false })
+    }
+    /// Next chunk into `buf`; 0 at EOF.
+    pub fn read(&mut self, buf: &mut [u8]) -> usize {
+        let mut total = 0;
+        while total < buf.len() {
+            if self.pos >= self.len {
+                if self.eof {
+                    break;
+                }
+                set_dma(self.dma.as_mut_ptr() as u64);
+                if self.fcb.read_seq() != 0 {
+                    self.eof = true;
+                    break;
+                }
+                self.pos = 0;
+                self.len = 128;
+            }
+            let n = (buf.len() - total).min(self.len - self.pos);
+            buf[total..total + n].copy_from_slice(&self.dma[self.pos..self.pos + n]);
+            self.pos += n;
+            total += n;
+        }
+        total
+    }
+    pub fn close(&mut self) {
+        self.fcb.close();
+    }
+}
+
+/// Streaming file writer (replaces any existing file). Buffers to
+/// 128-byte records; `finish` pads the last record with ^Z and
+/// closes. Write errors are sticky and reported, never panic.
+pub struct FileWriter {
+    fcb: Fcb,
+    dma: [u8; 128],
+    fill: usize,
+    failed: bool,
+}
+
+impl FileWriter {
+    pub fn create(spec: &cpm64_util::Filespec) -> Option<FileWriter> {
+        let mut fcb = Fcb::from_filespec(spec);
+        let _ = fcb.delete();
+        let mut fcb = Fcb::from_filespec(spec);
+        if !fcb.make() {
+            return None;
+        }
+        Some(FileWriter { fcb, dma: [0x1A; 128], fill: 0, failed: false })
+    }
+    pub fn write(&mut self, mut data: &[u8]) -> bool {
+        while !data.is_empty() && !self.failed {
+            let n = (128 - self.fill).min(data.len());
+            self.dma[self.fill..self.fill + n].copy_from_slice(&data[..n]);
+            self.fill += n;
+            data = &data[n..];
+            if self.fill == 128 {
+                set_dma(self.dma.as_mut_ptr() as u64);
+                if self.fcb.write_seq() != 0 {
+                    self.failed = true;
+                }
+                self.dma = [0x1A; 128];
+                self.fill = 0;
+            }
+        }
+        !self.failed
+    }
+    pub fn finish(&mut self) -> bool {
+        if !self.failed && self.fill > 0 {
+            set_dma(self.dma.as_mut_ptr() as u64);
+            if self.fcb.write_seq() != 0 {
+                self.failed = true;
+            }
+            self.fill = 0;
+        }
+        self.fcb.close() && !self.failed
+    }
+}
+
+/// File size in bytes (record-rounded), None if not found.
+pub fn file_size(spec: &cpm64_util::Filespec) -> Option<u64> {
+    let mut fcb = Fcb::from_filespec(spec);
+    fcb.compute_size_records().map(|r| r as u64 * 128)
+}
+
 /// Write a whole file, replacing any existing one. Data is padded
 /// to a 128-byte record with ^Z (text) — callers wanting binary
 /// padding pass pre-padded data. Returns false on error.
@@ -748,16 +851,31 @@ pub const FUNC_CONSOLE_COLORS: u64 = 102;
 pub const CONSOLE_COLORS_SIZE: u32 = 32;
 
 fn console_colors_op(op: u8, fg: u32, bg: u32) -> Option<(u32, u32)> {
+    console_op(op, fg, bg, 0).map(|(fg, bg, _)| (fg, bg))
+}
+
+fn console_op(op: u8, fg: u32, bg: u32, font_scale: u32) -> Option<(u32, u32, u32)> {
     let mut block = [0u8; CONSOLE_COLORS_SIZE as usize];
     block[0..4].copy_from_slice(&CONSOLE_COLORS_SIZE.to_le_bytes());
     block[8] = op;
     block[12..16].copy_from_slice(&fg.to_le_bytes());
     block[16..20].copy_from_slice(&bg.to_le_bytes());
+    block[20..24].copy_from_slice(&font_scale.to_le_bytes());
     if result_a(bdos(FUNC_CONSOLE_COLORS, block.as_mut_ptr() as u64, 0)) != 0 {
         return None;
     }
     let u32_at = |o: usize| u32::from_le_bytes(block[o..o + 4].try_into().unwrap());
-    Some((u32_at(12), u32_at(16)))
+    Some((u32_at(12), u32_at(16), u32_at(20)))
+}
+
+/// Current font scale (1..=4).
+pub fn get_font_scale() -> Option<u32> {
+    console_op(0, 0, 0, 0).map(|(_, _, s)| s.clamp(1, 4))
+}
+
+/// Set font scale (1..=4); returns scale in effect.
+pub fn set_font_scale(scale: u32) -> Option<u32> {
+    console_op(4, 0, 0, scale).map(|(_, _, s)| s)
 }
 
 /// Current console colours (fg, bg) 0xRRGGBB.
@@ -770,7 +888,7 @@ pub fn set_console_colors(fg: u32, bg: u32) -> Option<(u32, u32)> {
     console_colors_op(1, fg, bg)
 }
 
-/// Reset console colours to white on black.
+/// Reset console colours to white on black and font to normal.
 pub fn reset_console_colors() -> Option<(u32, u32)> {
     console_colors_op(2, 0, 0)
 }
@@ -780,12 +898,12 @@ pub fn clear_screen() {
     let _ = console_colors_op(3, 0, 0);
 }
 
-/// Bump allocator over the program heap (top 256 KiB of the
+/// Bump allocator over the program heap (top 512 KiB of the
 /// program region, mapped zeroed by the loader). Deallocation is
 /// a no-op; the heap resets on every program run. This lets
 /// transients use alloc (String/Vec via cpm64-util).
-pub const PROGRAM_HEAP_BASE: usize = 0x4C0000;
-pub const PROGRAM_HEAP_SIZE: usize = 256 * 1024;
+pub const PROGRAM_HEAP_BASE: usize = 0x480000;
+pub const PROGRAM_HEAP_SIZE: usize = 512 * 1024;
 
 struct BumpAlloc {
     next: core::sync::atomic::AtomicUsize,
@@ -823,6 +941,6 @@ static ALLOCATOR: BumpAlloc = BumpAlloc {
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    print_str("\r\nProgram panic\r\n");
+    print_str("\r\nProgram error (internal fault; please report the command)\r\n");
     exit(1);
 }

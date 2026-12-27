@@ -288,8 +288,21 @@ pub enum DeviceCommand {
     List(Option<String>),
     /// DEVICE CONSOLE COLOR=GREEN ON BLACK (either side optional).
     SetColor { fg: Option<NamedColor>, bg: Option<NamedColor> },
-    /// DEVICE CONSOLE RESET — back to white on black, config removed.
+    /// DEVICE CONSOLE FONT=1..4 (glyph scale; LARGE=2, NORMAL=1).
+    SetFont { scale: u32 },
+    /// DEVICE CONSOLE RESET — white on black, normal font, config removed.
     Reset,
+}
+
+/// Font scale 1..=4, or aliases NORMAL=1, LARGE/BIG=2 (also 1X..4X).
+pub fn parse_font_scale(s: &str) -> Option<u32> {
+    match s.trim().to_ascii_uppercase().as_str() {
+        "NORMAL" | "SMALL" | "1" | "1X" => Some(1),
+        "LARGE" | "BIG" | "2" | "2X" => Some(2),
+        "3" | "3X" => Some(3),
+        "4" | "4X" => Some(4),
+        _ => None,
+    }
 }
 
 /// Parse the DEVICE argument tail.
@@ -316,8 +329,11 @@ pub fn parse_device(args: &str) -> Option<DeviceCommand> {
     if rest == ["RESET"] {
         return Some(DeviceCommand::Reset);
     }
-    // COLOR=<fg> [ON <bg>]  |  COLOR=ON <bg>  |  COLOR=<fg>
     let joined = rest.join(" ");
+    if let Some(spec) = joined.strip_prefix("FONT=") {
+        return parse_font_scale(spec.trim()).map(|scale| DeviceCommand::SetFont { scale });
+    }
+    // COLOR=<fg> [ON <bg>]  |  COLOR=ON <bg>  |  COLOR=<fg>
     let spec = joined.strip_prefix("COLOR=")?.trim();
     if spec.is_empty() {
         return None;
@@ -354,9 +370,10 @@ pub fn parse_device(args: &str) -> Option<DeviceCommand> {
 
 /// The default DEVICE.CFG, fully commented. DEVICE writes this
 /// (with the chosen colours filled in) when no config exists yet.
-pub fn format_device_cfg(fg: u32, bg: u32) -> String {
+pub fn format_device_cfg(fg: u32, bg: u32, font_scale: u32) -> String {
     let fg_name = color_name(fg).unwrap_or("BRIGHTWHITE");
     let bg_name = color_name(bg).unwrap_or("BLACK");
+    let font_name = font_scale.clamp(1, 4);
     alloc::format!(
         "# CPM64 device configuration\r\n\
          # Written by DEVICE; edit freely with ED, then reboot.\r\n\
@@ -368,9 +385,12 @@ pub fn format_device_cfg(fg: u32, bg: u32) -> String {
          # BROWN WHITE GRAY BRIGHTBLUE BRIGHTGREEN BRIGHTCYAN\r\n\
          # BRIGHTRED BRIGHTMAGENTA YELLOW BRIGHTWHITE AMBER PHOSPHOR\r\n\
          # Defaults if a line is missing: FOREGROUND=BRIGHTWHITE,\r\n\
-         # BACKGROUND=BLACK (white on black).\r\n\
+         # BACKGROUND=BLACK (white on black), FONT=1.\r\n\
+         # Console font size: CONSOLE.FONT=1 to 4 (glyph scale;\r\n\
+         # 1 normal, 2 large, 3 and 4 bigger, fewer cols/rows).\r\n\
          CONSOLE.FOREGROUND={fg_name}\r\n\
-         CONSOLE.BACKGROUND={bg_name}\r\n"
+         CONSOLE.BACKGROUND={bg_name}\r\n\
+         CONSOLE.FONT={font_name}\r\n"
     )
 }
 
@@ -380,12 +400,14 @@ pub fn format_device_cfg(fg: u32, bg: u32) -> String {
 pub struct DeviceCfg {
     pub fg: u32,
     pub bg: u32,
+    /// CONSOLE.FONT=1..4 glyph scale; default 1.
+    pub font_scale: u32,
     pub warnings: Vec<String>,
 }
 
 /// Parse DEVICE.CFG text. Forgiving by design (see above).
 pub fn parse_device_cfg(text: &str) -> DeviceCfg {
-    let mut cfg = DeviceCfg { fg: DEFAULT_FG, bg: DEFAULT_BG, warnings: Vec::new() };
+    let mut cfg = DeviceCfg { fg: DEFAULT_FG, bg: DEFAULT_BG, font_scale: 1, warnings: Vec::new() };
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim().trim_end_matches('\u{1a}').trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -414,7 +436,19 @@ pub fn parse_device_cfg(text: &str) -> DeviceCfg {
             key_norm.as_str(),
             "CONSOLE.BACKGROUND" | "CONSOLE_BACKGROUND" | "BACKGROUND" | "CONSOLE.BG" | "BG"
         );
-        if is_fg || is_bg {
+        let is_font = matches!(
+            key_norm.as_str(),
+            "CONSOLE.FONT" | "CONSOLE_FONT" | "FONT" | "CONSOLE.FONT_SIZE" | "FONT_SIZE"
+        );
+        if is_font {
+            match parse_font_scale(value) {
+                Some(scale) => cfg.font_scale = scale,
+                None => cfg.warnings.push(alloc::format!(
+                    "DEVICE.CFG line {} ignored (unknown font '{value}'; use 1 to 4)",
+                    i + 1
+                )),
+            }
+        } else if is_fg || is_bg {
             match color_by_name(value) {
                 Some(c) => {
                     if is_fg { cfg.fg = c.rgb } else { cfg.bg = c.rgb }
@@ -439,15 +473,17 @@ pub fn parse_device_cfg(text: &str) -> DeviceCfg {
 /// BACKGROUND values change in place. Missing keys are appended
 /// (with a short comment). With no existing file, writes the
 /// fully commented default.
-pub fn rewrite_device_cfg(existing: Option<&str>, fg: u32, bg: u32) -> String {
+pub fn rewrite_device_cfg(existing: Option<&str>, fg: u32, bg: u32, font_scale: u32) -> String {
     let Some(existing) = existing.filter(|t| !t.trim().is_empty()) else {
-        return format_device_cfg(fg, bg);
+        return format_device_cfg(fg, bg, font_scale);
     };
     let fg_name = color_name(fg).unwrap_or("BRIGHTWHITE");
     let bg_name = color_name(bg).unwrap_or("BLACK");
     let mut out = String::new();
+    let font_name = font_scale.clamp(1, 4);
     let mut seen_fg = false;
     let mut seen_bg = false;
+    let mut seen_font = false;
     for raw in existing.lines() {
         let line = raw.trim_end_matches('\u{1a}');
         let trimmed = line.trim();
@@ -470,6 +506,13 @@ pub fn rewrite_device_cfg(existing: Option<&str>, fg: u32, bg: u32) -> String {
                     out.push_str(&alloc::format!("CONSOLE.BACKGROUND={bg_name}\r\n"));
                     seen_bg = true;
                     replaced = true;
+                } else if matches!(
+                    key_norm.as_str(),
+                    "CONSOLE.FONT" | "CONSOLE_FONT" | "FONT" | "CONSOLE.FONT_SIZE" | "FONT_SIZE"
+                ) {
+                    out.push_str(&alloc::format!("CONSOLE.FONT={font_name}\r\n"));
+                    seen_font = true;
+                    replaced = true;
                 }
             }
         }
@@ -485,6 +528,10 @@ pub fn rewrite_device_cfg(existing: Option<&str>, fg: u32, bg: u32) -> String {
     if !seen_bg {
         out.push_str("# Console background colour (added by DEVICE)\r\n");
         out.push_str(&alloc::format!("CONSOLE.BACKGROUND={bg_name}\r\n"));
+    }
+    if !seen_font {
+        out.push_str("# Console font size 1 to 4 (added by DEVICE)\r\n");
+        out.push_str(&alloc::format!("CONSOLE.FONT={font_name}\r\n"));
     }
     out
 }
@@ -817,15 +864,23 @@ mod tests {
         }
         assert_eq!(parse_device("CONSOLE RESET").unwrap(), DeviceCommand::Reset);
         assert!(parse_device("CONSOLE COLOR=PUCE").is_none());
+        assert_eq!(parse_device("CONSOLE FONT=LARGE").unwrap(), DeviceCommand::SetFont { scale: 2 });
+        assert_eq!(parse_device("console font=normal").unwrap(), DeviceCommand::SetFont { scale: 1 });
+        assert_eq!(parse_device("CONSOLE FONT=3").unwrap(), DeviceCommand::SetFont { scale: 3 });
+        assert_eq!(parse_device("CONSOLE FONT=4").unwrap(), DeviceCommand::SetFont { scale: 4 });
+        assert!(parse_device("CONSOLE FONT=5").is_none());
+        assert!(parse_device("CONSOLE FONT=0").is_none());
+        assert!(parse_device("CONSOLE FONT=HUGE").is_none());
     }
 
     #[test]
     fn device_cfg_roundtrip() {
-        let cfg = format_device_cfg(0x00AA00, 0x000000);
+        let cfg = format_device_cfg(0x00AA00, 0x000000, 3);
         assert!(cfg.contains("# CPM64 device configuration"));
         assert!(cfg.contains("CONSOLE.FOREGROUND=GREEN"));
+        assert!(cfg.contains("CONSOLE.FONT=3"));
         let parsed = parse_device_cfg(&cfg);
-        assert_eq!((parsed.fg, parsed.bg), (0x00AA00, 0x000000));
+        assert_eq!((parsed.fg, parsed.bg, parsed.font_scale), (0x00AA00, 0x000000, 3));
         assert!(parsed.warnings.is_empty());
         let parsed = parse_device_cfg("");
         assert_eq!((parsed.fg, parsed.bg), (DEFAULT_FG, DEFAULT_BG));
@@ -841,13 +896,14 @@ mod tests {
     #[test]
     fn device_cfg_rewrite_preserves_comments() {
         let existing = "# my colours, do not lose this\nCONSOLE.FOREGROUND=GREEN\n# bg below\n";
-        let out = rewrite_device_cfg(Some(existing), 0xFFB000, 0x0000AA);
+        let out = rewrite_device_cfg(Some(existing), 0xFFB000, 0x0000AA, 4);
         assert!(out.contains("# my colours, do not lose this"));
         assert!(out.contains("CONSOLE.FOREGROUND=AMBER"));
         assert!(out.contains("# bg below"));
         assert!(out.contains("CONSOLE.BACKGROUND=BLUE"));
+        assert!(out.contains("CONSOLE.FONT=4"));
         assert_eq!(parse_device_cfg(&out).warnings.len(), 0);
-        let fresh = rewrite_device_cfg(None, 0x00AA00, 0);
+        let fresh = rewrite_device_cfg(None, 0x00AA00, 0, 1);
         assert!(fresh.contains("CONSOLE.FOREGROUND=GREEN"));
     }
 

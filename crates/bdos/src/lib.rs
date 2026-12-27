@@ -2,7 +2,7 @@
 //!
 //! The BDOS implements CP/M 2.2 functions 0-37, plus CPM64
 //! extension functions 100 (memory information), 101 (drive
-//! information, for STAT) and 102 (console colours, for DEVICE).
+//! information, for STAT) and 102 (console colours/font, for DEVICE).
 //! It works against a
 //! [`cpmfs::CpmFs`] filesystem (backed by any [`cpmfs::Disk`]) and a
 //! [`Console`] trait (implemented by the kernel's dual console).
@@ -44,6 +44,14 @@ pub trait Console {
     fn read_char(&mut self) -> u8;
     /// Write one byte.
     fn write_char(&mut self, ch: u8);
+    /// Write a run of bytes. Consoles with a framebuffer override
+    /// this to batch scrolling (one pixel move per string, not per
+    /// line); the default is byte-at-a-time.
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_char(b);
+        }
+    }
     /// True if a byte is available without blocking.
     fn char_ready(&mut self) -> bool;
     /// Printer (list device) output.
@@ -59,6 +67,10 @@ pub trait Console {
     }
     /// Clear the screen, filling with the background colour.
     fn clear_screen(&mut self) {}
+    /// Set glyph scale (1..=4). False if unsupported.
+    fn set_font_scale(&mut self, _scale: u32) -> bool { false }
+    /// Current glyph scale.
+    fn font_scale(&mut self) -> u32 { 1 }
 }
 
 /// What the BDOS asks the caller to do after a dispatch.
@@ -111,20 +123,22 @@ pub const FUNC_GET_DRIVE_INFO: u8 = 101;
 pub const DRIVE_INFO_VERSION: u32 = 1;
 pub const DRIVE_INFO_SIZE: u32 = 64;
 
-/// BDOS function 102 (CPM64 extension): console colours for DEVICE.
+/// BDOS function 102 (CPM64 extension): console colours/font for DEVICE.
 /// Parameter block: 0 u32 size, 4 u32 version, 8 u8 op
-/// (0=get, 1=set, 2=reset to white-on-black, 3=clear screen),
-/// 12 u32 fg (0xRRGGBB), 16 u32 bg. On return fg/bg hold the
-/// colours now in effect. Size 32. A=0/HL=version on success,
+/// (0=get, 1=set colours, 2=reset white-on-black+normal font,
+/// 3=clear screen, 4=set font scale from offset 20),
+/// 12 u32 fg (0xRRGGBB), 16 u32 bg, 20 u32 font scale (1..4).
+/// On return fg/bg/scale hold values now in effect. Size 32. A=0/HL=version on success,
 /// A=0xFF/HL=required size on bad capacity, A=0xFE if the console
 /// cannot do colours.
 pub const FUNC_CONSOLE_COLORS: u8 = 102;
-pub const CONSOLE_COLORS_VERSION: u32 = 1;
+pub const CONSOLE_COLORS_VERSION: u32 = 2;
 pub const CONSOLE_COLORS_SIZE: u32 = 32;
 pub const CONSOLE_OP_GET: u8 = 0;
 pub const CONSOLE_OP_SET: u8 = 1;
 pub const CONSOLE_OP_RESET: u8 = 2;
 pub const CONSOLE_OP_CLEAR: u8 = 3;
+pub const CONSOLE_OP_SET_FONT: u8 = 4;
 
 /// Memory information returned by BDOS function 100
 /// ([`FUNC_GET_MEMORY_INFO`], a CPM64 extension).
@@ -558,12 +572,12 @@ pub const PROGRAM_MAX_IMAGE_SIZE: u64 = PROGRAM_REGION_SIZE - PAGE_SIZE;
 pub const PROGRAM_STACK_BASE: u64 = 0x600000;
 /// Program stack size: 64 KiB.
 pub const PROGRAM_STACK_SIZE: u64 = 64 * 1024;
-/// Program heap (bump allocator in cpm64-sys): top 256 KiB of the
+/// Program heap (bump allocator in cpm64-sys): top 512 KiB of the
 /// program region, mapped zeroed by the loader on every run.
 /// Programs must keep their image clear of it (images are far
 /// smaller in practice; the loader rejects overlap).
-pub const PROGRAM_HEAP_BASE: u64 = PROGRAM_BASE + PROGRAM_REGION_SIZE - 256 * 1024;
-pub const PROGRAM_HEAP_SIZE: u64 = 256 * 1024;
+pub const PROGRAM_HEAP_BASE: u64 = PROGRAM_BASE + PROGRAM_REGION_SIZE - 512 * 1024;
+pub const PROGRAM_HEAP_SIZE: u64 = 512 * 1024;
 
 impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
     /// Single-disk constructor (legacy): the filesystem becomes A:.
@@ -743,17 +757,24 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         self.console.write_char(ch);
     }
 
+    /// Batched console output (scrolls move pixels once).
+    pub fn console_output_bytes(&mut self, bytes: &[u8]) {
+        self.console.write_bytes(bytes);
+    }
+
     /// Function 9: print a `$`-terminated string at `addr`.
     pub fn print_string(&mut self, addr: u64) {
         let mut p = self.ptr(addr);
+        let mut buf = alloc::vec::Vec::new();
         loop {
             let ch = unsafe { *p };
             if ch == b'$' {
                 break;
             }
-            self.console.write_char(ch);
+            buf.push(ch);
             p = unsafe { p.add(1) };
         }
+        self.console.write_bytes(&buf);
     }
 
     /// Function 10: read a console line into the buffer at `addr`.
@@ -1435,6 +1456,11 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
             }
             CONSOLE_OP_RESET => {
                 ok = self.console.set_console_colors(0xFFFFFF, 0x000000);
+                ok = (self.console.font_scale() == 1 || self.console.set_font_scale(1)) && ok;
+            }
+            CONSOLE_OP_SET_FONT => {
+                let scale = self.read_block_u32(addr, 20);
+                ok = (1..=4).contains(&scale) && self.console.set_font_scale(scale);
             }
             CONSOLE_OP_CLEAR => {
                 self.console.clear_screen();
@@ -1448,6 +1474,7 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         b[8] = op;
         b[12..16].copy_from_slice(&fg.to_le_bytes());
         b[16..20].copy_from_slice(&bg.to_le_bytes());
+        b[20..24].copy_from_slice(&self.console.font_scale().to_le_bytes());
         self.write_block(addr, &b);
         if ok {
             (0, CONSOLE_COLORS_VERSION)

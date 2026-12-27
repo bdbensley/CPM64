@@ -60,7 +60,10 @@ fn show_files(spec: &Filespec) -> i32 {
             let mut buf = [0u8; 16];
             let n = e.filename(&mut buf);
             let name = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let mut f = parse_filespec(&name).unwrap();
+            let Some(mut f) = parse_filespec(&name) else {
+                entry = search_next();
+                continue;
+            };
             f.drive = spec.drive;
             let mut fcb = Fcb::from_filespec(&f);
             let records = fcb.compute_size_records().unwrap_or(0) as u64;

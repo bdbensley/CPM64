@@ -37,8 +37,9 @@ impl DualConsole {
     /// Write a string directly (early boot, before the BDOS exists).
     pub fn write_str(&mut self, s: &str) {
         for b in s.bytes() {
-            self.write_char(b);
+            self.serial.write_byte(b);
         }
+        self.fb.write_str(s);
     }
 }
 
@@ -85,6 +86,13 @@ impl Console for DualConsole {
         self.fb.write_char(ch as char);
     }
 
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.serial.write_byte(b);
+        }
+        self.fb.write_bytes(bytes);
+    }
+
     fn char_ready(&mut self) -> bool {
         self.serial.data_ready()
             || crate::usb::keyboard_ready()
@@ -107,5 +115,11 @@ impl Console for DualConsole {
 
     fn clear_screen(&mut self) {
         self.fb.clear();
+    }
+    fn set_font_scale(&mut self, scale: u32) -> bool {
+        self.fb.set_font_scale(scale as usize)
+    }
+    fn font_scale(&mut self) -> u32 {
+        self.fb.font_scale() as u32
     }
 }

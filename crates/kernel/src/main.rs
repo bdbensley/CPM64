@@ -281,7 +281,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         );
     });
 
-    // ---- DEVICE.CFG: apply saved console colours, if present ----
+    // ---- DEVICE.CFG: apply saved console colours/font, if present ----
     // Plain-text config on A: (see DEVICE). Forgiving parse:
     // unknown lines are ignored; colours apply before the banner.
     bdos_lock(|bdos| {
@@ -295,6 +295,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 let text = alloc::string::String::from_utf8_lossy(&buf[..n]);
                 let cfg = cpm64_util::parse_device_cfg(&text);
                 bdos.console.set_console_colors(cfg.fg, cfg.bg);
+                bdos.console.set_font_scale(cfg.font_scale);
             }
         }
     });

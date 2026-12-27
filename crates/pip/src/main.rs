@@ -1,6 +1,10 @@
 //! PIP — Peripheral Interchange Program for CPM64.
 //! In tribute to Gary Kildall (1942-1994), creator of CP/M.
 //! By Brett Bensley and Mark Bensley.
+//!
+//! Streaming copy (4 KiB chunks): no whole-file buffer, so files
+//! of any size copy within the program heap. (v0.4.1 allocated a
+//! 512 KiB buffer against a 256 KiB heap and panicked on the Dell.)
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -46,69 +50,156 @@ fn expand(spec: &Filespec) -> Vec<Filespec> {
     out
 }
 
-fn read_source(ep: &PipEndpoint, text: bool) -> Option<Vec<u8>> {
+enum Sink {
+    File(FileWriter),
+    Con,
+    Lst,
+    Nul,
+}
+
+impl Sink {
+    fn open(ep: &PipEndpoint) -> Option<Sink> {
+        match ep {
+            PipEndpoint::Device("CON") => Some(Sink::Con),
+            PipEndpoint::Device("LST") => Some(Sink::Lst),
+            PipEndpoint::Device("NUL") => Some(Sink::Nul),
+            PipEndpoint::Device(_) => None,
+            PipEndpoint::File(spec) => FileWriter::create(spec).map(Sink::File),
+        }
+    }
+    fn write(&mut self, data: &[u8]) -> bool {
+        match self {
+            Sink::File(w) => w.write(data),
+            Sink::Con => {
+                for &b in data {
+                    print_char(b);
+                }
+                true
+            }
+            Sink::Lst => {
+                for &b in data {
+                    list_out(b);
+                }
+                true
+            }
+            Sink::Nul => true,
+        }
+    }
+    fn finish(&mut self) -> bool {
+        match self {
+            Sink::File(w) => w.finish(),
+            _ => true,
+        }
+    }
+}
+
+/// Stream one source into the sink. Returns bytes copied.
+fn copy_source(ep: &PipEndpoint, sink: &mut Sink, text: bool) -> Option<u64> {
+    let mut total: u64 = 0;
+    let mut chunk = [0u8; 4096];
     match ep {
         PipEndpoint::Device("CON") => {
             print_str("Type input, end with ^Z on its own line:\r\n");
-            let mut data = Vec::new();
             loop {
                 let mut buf = [0u8; 128];
                 let n = read_line(&mut buf);
                 if n == 1 && buf[0] == 0x1A {
                     break;
                 }
-                data.extend_from_slice(&buf[..n]);
-                data.extend_from_slice(b"\r\n");
+                if !sink.write(&buf[..n]) || !sink.write(b"\r\n") {
+                    return None;
+                }
+                total += n as u64 + 2;
             }
-            Some(data)
+            Some(total)
         }
         PipEndpoint::Device(_) => None,
         PipEndpoint::File(spec) => {
-            let mut buf = alloc::vec![0u8; 512 * 1024];
-            let n = read_file(spec, &mut buf)?;
-            buf.truncate(n);
-            if text {
-                if let Some(pos) = buf.iter().position(|&b| b == 0x1A) {
-                    buf.truncate(pos);
+            let mut reader = FileReader::open(spec)?;
+            loop {
+                let n = reader.read(&mut chunk);
+                if n == 0 {
+                    break;
+                }
+                let mut data = &chunk[..n];
+                let mut stop = false;
+                if text {
+                    if let Some(pos) = data.iter().position(|&b| b == 0x1A) {
+                        data = &data[..pos];
+                        stop = true;
+                    }
+                }
+                if !sink.write(data) {
+                    reader.close();
+                    return None;
+                }
+                total += data.len() as u64;
+                if stop {
+                    break;
                 }
             }
-            Some(buf)
+            reader.close();
+            Some(total)
         }
     }
 }
 
-fn write_dest(ep: &PipEndpoint, data: &[u8], text: bool) -> bool {
-    match ep {
-        PipEndpoint::Device("CON") => {
-            for &b in data {
-                if text && b == 0x1A { break; }
-                print_char(b);
+/// Verify dest file equals the concatenated sources, streaming.
+fn verify(dest: &Filespec, sources: &[Filespec], text: bool) -> bool {
+    let Some(mut d) = FileReader::open(dest) else {
+        return false;
+    };
+    let mut dbuf = [0u8; 4096];
+    let mut dpos = 0usize;
+    let mut dlen = 0usize;
+    for spec in sources {
+        let Some(mut s) = FileReader::open(spec) else {
+            return false;
+        };
+        let mut sbuf = [0u8; 4096];
+        loop {
+            let n = s.read(&mut sbuf);
+            if n == 0 {
+                break;
             }
-            true
-        }
-        PipEndpoint::Device("LST") => {
-            for &b in data {
-                if text && b == 0x1A { break; }
-                list_out(b);
+            let mut data = &sbuf[..n];
+            let mut stop = false;
+            if text {
+                if let Some(pos) = data.iter().position(|&b| b == 0x1A) {
+                    data = &data[..pos];
+                    stop = true;
+                }
             }
-            true
+            let mut off = 0;
+            while off < data.len() {
+                if dpos >= dlen {
+                    dlen = d.read(&mut dbuf);
+                    dpos = 0;
+                    if dlen == 0 {
+                        return false;
+                    }
+                }
+                let m = (data.len() - off).min(dlen - dpos);
+                if dbuf[dpos..dpos + m] != data[off..off + m] {
+                    return false;
+                }
+                dpos += m;
+                off += m;
+            }
+            if stop {
+                break;
+            }
         }
-        PipEndpoint::Device("NUL") => true,
-        PipEndpoint::Device(_) => false,
-        PipEndpoint::File(spec) => write_file(spec, data),
+        s.close();
     }
+    d.close();
+    true
 }
 
-fn verify(dest: &PipEndpoint, data: &[u8]) -> bool {
-    if let PipEndpoint::File(spec) = dest {
-        let mut buf = alloc::vec![0u8; 512 * 1024];
-        match read_file(spec, &mut buf) {
-            Some(n) => buf[..n.min(data.len())] == data[..n.min(data.len())],
-            None => false,
-        }
-    } else {
-        true
-    }
+fn same_file(a: &Filespec, b: &Filespec) -> bool {
+    a.drive.unwrap_or_else(get_current_disk) == b.drive.unwrap_or_else(get_current_disk)
+        && a.name == b.name
+        && a.ext == b.ext
 }
 
 #[no_mangle]
@@ -148,70 +239,116 @@ pub extern "C" fn main() -> i32 {
             for file in files {
                 let mut dest = file.clone();
                 dest.drive = dest_drive;
-                let dest_ep = PipEndpoint::File(dest);
-                match read_source(&PipEndpoint::File(file.clone()), cmd.text) {
-                    Some(data) if write_dest(&dest_ep, &data, cmd.text) => {
+                if same_file(&file, &dest) {
+                    print_str("PIP: source and destination are the same file: ");
+                    print_str(&file.display());
+                    print_str("\r\n");
+                    failures += 1;
+                    continue;
+                }
+                let dest_ep = PipEndpoint::File(dest.clone());
+                let copied = Sink::open(&dest_ep).and_then(|mut sink| {
+                    let r = copy_source(&PipEndpoint::File(file.clone()), &mut sink, cmd.text);
+                    if r.is_some() && sink.finish() {
+                        r
+                    } else {
+                        None
+                    }
+                });
+                match copied {
+                    Some(bytes) => {
                         print_str(&file.display());
                         print_str(" -> ");
-                        if let PipEndpoint::File(d) = &dest_ep {
-                            print_str(&d.display());
-                        }
+                        print_str(&dest.display());
                         print_str(" (");
-                        print_u64(data.len() as u64);
+                        print_u64(bytes);
                         print_str(" bytes)\r\n");
-                        if cmd.verify && !verify(&dest_ep, &data) {
+                        if cmd.verify && !verify(&dest, core::slice::from_ref(&file), cmd.text) {
                             print_str("PIP: verify FAILED\r\n");
                             failures += 1;
                         }
                     }
-                    _ => {
+                    None => {
                         print_str("PIP: copy failed for ");
                         print_str(&file.display());
-                        print_str("\r\n");
+                        print_str(" (missing source or cannot write destination)\r\n");
                         failures += 1;
                     }
                 }
             }
         }
     } else {
-        let mut all: Vec<u8> = Vec::new();
+        // Expand and pre-check sources before truncating destination.
+        let mut files: Vec<PipEndpoint> = Vec::new();
+        let mut file_specs: Vec<Filespec> = Vec::new();
         for src in &cmd.sources {
-            let files: Vec<PipEndpoint> = match src {
+            match src {
                 PipEndpoint::File(spec) => {
-                    expand(spec).into_iter().map(PipEndpoint::File).collect()
-                }
-                dev => alloc::vec![dev.clone()],
-            };
-            if files.is_empty() {
-                print_str("PIP: no files match\r\n");
-                failures += 1;
-            }
-            for f in &files {
-                match read_source(f, cmd.text) {
-                    Some(data) => all.extend_from_slice(&data),
-                    None => {
-                        print_str("PIP: cannot read source\r\n");
+                    let expanded = expand(spec);
+                    if expanded.is_empty() {
+                        print_str("PIP: no files match\r\n");
                         failures += 1;
                     }
+                    for f in expanded {
+                        if let PipEndpoint::File(dest) = &cmd.dest {
+                            if same_file(&f, dest) {
+                                print_str("PIP: source and destination are the same file\r\n");
+                                failures += 1;
+                            }
+                        }
+                        if file_size(&f).is_none() {
+                            print_str("PIP: cannot read source ");
+                            print_str(&f.display());
+                            print_str("\r\n");
+                            failures += 1;
+                        }
+                        file_specs.push(f.clone());
+                        files.push(PipEndpoint::File(f));
+                    }
                 }
+                dev => files.push(dev.clone()),
             }
         }
         if failures == 0 {
-            if write_dest(&cmd.dest, &all, cmd.text) {
-                print_str("PIP: ");
-                print_u64(all.len() as u64);
-                print_str(" bytes copied\r\n");
-                if cmd.verify {
-                    if verify(&cmd.dest, &all) {
-                        print_str("PIP: verify OK\r\n");
-                    } else {
-                        print_str("PIP: verify FAILED\r\n");
+            match Sink::open(&cmd.dest) {
+                Some(mut sink) => {
+                    let mut total: u64 = 0;
+                    for f in &files {
+                        match copy_source(f, &mut sink, cmd.text) {
+                            Some(bytes) => total += bytes,
+                            None => {
+                                print_str("PIP: copy failed while reading/writing\r\n");
+                                failures += 1;
+                                break;
+                            }
+                        }
+                    }
+                    if failures == 0 && !sink.finish() {
+                        print_str("PIP: cannot finish writing destination\r\n");
                         failures += 1;
                     }
+                    if failures == 0 {
+                        print_str("PIP: ");
+                        print_u64(total);
+                        print_str(" bytes copied\r\n");
+                        if cmd.verify {
+                            let ok = match &cmd.dest {
+                                PipEndpoint::File(dest) => verify(dest, &file_specs, cmd.text),
+                                _ => true,
+                            };
+                            if ok {
+                                print_str("PIP: verify OK\r\n");
+                            } else {
+                                print_str("PIP: verify FAILED\r\n");
+                                failures += 1;
+                            }
+                        }
+                    }
                 }
-            } else {
-                print_str("PIP: cannot write destination\r\n");
-                failures += 1;
+                None => {
+                    print_str("PIP: cannot write destination\r\n");
+                    failures += 1;
+                }
             }
         }
     }

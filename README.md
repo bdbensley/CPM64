@@ -2,20 +2,37 @@
 
 By Brett Bensley and Mark Bensley.
 
-Version **0.4.0**. New in this release: the **transient commands**
+Version **0.4.2**. New in this release: **ED/PIP/DUMP panic fix
+and large font** — PIP and DUMP now stream files in 4 KiB chunks
+instead of allocating a 512 KiB whole-file buffer against the
+program heap (the v0.4.1 Dell panic), ED caps files at 128 KiB
+with a friendly error, the program heap is 512 KiB, and
+`DEVICE CONSOLE FONT=1` to `FONT=4` sets glyph scale
+(LARGE=2, NORMAL=1 aliases) (persisted as `CONSOLE.FONT` in `A:DEVICE.CFG`, applied at
+boot; RESET restores normal). Version 0.4.1: **smooth scrolling** —
+the console no longer clears and re-renders the whole screen on
+every scrolled line (on an uncached framebuffer that tore visibly
+on real hardware); pixel rows now shift with one overlapping copy,
+long output batches its scrolls into a single move, and glyphs
+draw with word-sized pixel writes. Version 0.4.0 added the
+**transient commands**
 — `PIP`, `STAT`, `DUMP`, `ED`, and `DEVICE` seeded on the disk
 (see [Transient commands](#transient-commands)) — plus BDOS
 extensions 101 (drive information) and 102 (console colours),
 console foreground/background colours persisted in a plain-text
 `A:DEVICE.CFG`, a 1 MiB program region (was 64 KiB) with a
-256 KiB program heap, and `cpm64-sys` Phase-0 helpers (command
+512 KiB program heap, and `cpm64-sys` Phase-0 helpers (command
 tail, search/rename/size/user wrappers, whole-file read/write).
 `ED` is included for fun and history. An assembler (`ASM`) is
 deliberately **deferred to other developers** for the processors
 they need to work on; CPM64 provides the system, BDOS, and
 program format, and the Rust cross-build is the toolchain.
-Hardware status, honestly: v0.3.6 is hardware-proven (below);
-v0.4.0 awaits Brett's test on the Dell. Version 0.3.6:
+Hardware status, honestly — work in progress: v0.3.6 is
+hardware-proven (below), and STAT plus DEVICE console colours
+were verified on the Dell under v0.4.1 (2026-12-27); the
+v0.4.1 smooth-scrolling fix and the v0.4.2 ED/PIP/DUMP panic
+fixes and adjustable DEVICE font await Brett's hardware
+confirmation on the Dell. Version 0.3.6:
 absent-COM1 detection — most modern laptops have no serial port, reads float to 0xFF, and the console's serial-first check entered a blocking receive that starved both USB and PS/2 keyboards (real Dell, v0.3.5: everything enumerated, nothing typed; QEMU has a real COM1 and hid it). The UART is now probed via its scratch register, ignored when absent, keyboards poll before serial, and the boot log prints COM1 present/absent. Version 0.3.5: USB keyboard input fixed on real hardware — the interrupt-IN report TRB is now queued only after SET_CONFIGURATION/SET_PROTOCOL (queueing it earlier let the device STALL the unconfigured endpoint, halting it in the xHC: enumerated and "ready" but never typed on a real Dell; QEMU NAKs instead), periodic endpoints carry Max ESIT Payload, error completions recover via Reset Endpoint + Set TR Dequeue + clear-halt, boot log prints keyboard endpoint/interval/protocol diagnostics, and the PS/2 controller is now initialised (port enable, translation, scanning) for internal laptop keyboards. Version 0.3.4: a tribute to Gary Kildall on the start screen, in this README, and in the on-disk README.TXT (see [Tribute](#tribute)). Version 0.3.3: USB enumeration powers every root port and waits for attach before scanning (after HCRST, Intel PCH ports come up unpowered, so v0.3.2 saw no connected devices on a real Dell), reset debounce + retry, and per-port boot diagnostics (legacy handoff outcome, USB2/USB3 port protocol map, CCS/PP port bitmaps, connected-port PORTSC, enumeration failure stage). Version 0.3.2 sized the xHCI DMA pool from controller capabilities (real controllers can demand up to 1023 scratchpad pages; the old fixed 256 KiB pool failed init with OutOfMemory on real hardware), capped enabled slots at 32, and printed slots/ports/scratchpads/DMA pool diagnostics. Version 0.3.1 added **BDOS function 100, get
 memory information** — a CPM64 extension (see
 [BDOS-entry ABI](#bdos-entry-abi-for-programs)) reporting total,
@@ -92,7 +109,7 @@ flat binaries that call the BDOS the CP/M way.
 | `crates/bios` | Hardware drivers (`no_std` + `alloc`). Serial COM1 (`uart_16550`), framebuffer text console (`font8x8`, host-testable `TextGrid`), PS/2 keyboard (set-1 scancodes, shift/caps), ATA PIO LBA28 disk, USB (PCI discovery, xHCI host controller polling with root-hub + external-hub enumeration, HID boot keyboard, bulk-only mass storage), AHCI SATA (polling, DMA EXT LBA48), and NVMe (polling, admin + one I/O queue pair). The pure protocol logic (`usb_pure`, `storage_pure`: descriptors, HID reports, BOT/SCSI packets, TRBs, AHCI/NVMe command structures, GPT parse/build) is host-tested. |
 | `crates/bdos` | CP/M 2.2 BDOS functions 0–37 plus CPM64 extensions 100 (memory), 101 (drive info), 102 (console colours) (`no_std` + `alloc`, host-testable). FCB handling, console I/O, file open/close/search/read/write/make/delete/rename, random access, DMA, user number, and a 26-entry drive table (A:-Z:) with login/read-only vectors and reset-drive semantics. Works on any `Disk` via the `cpmfs` trait. |
 | `crates/ccp` | Console Command Processor (`no_std` + `alloc`, host-testable). Prompt `A>`, built-ins DIR/ERA/REN/TYPE/SAVE/USER/DRIVES/FORMAT/USB/INSTALL, validated drive switching (`B:`), drive-prefixed file arguments, BYE, and program running. Generic over a `System` trait the kernel implements on top of the BDOS. |
-| `crates/cpm64-sys` | User library for native programs (`no_std` + bump-allocator heap). `_start` (captures RBX), `bdos()` wrapper, `args()` command tail, console/FCB/search/rename/size/user wrappers, whole-file read/write, drive-info (101) and console-colour (102) wrappers, banner helper, `exit`. |
+| `crates/cpm64-sys` | User library for native programs (`no_std` + bump-allocator heap). `_start` (captures RBX), `bdos()` wrapper, `args()` command tail, console/FCB/search/rename/size/user wrappers, whole-file + streaming read/write, drive-info (101) and console-colour/font (102) wrappers, banner helper, `exit`. |
 | `crates/cpm64-util` | Pure, host-testable helpers shared by transients and kernel: filespec/PIP/DEVICE/ED parsers, colour palette, `DEVICE.CFG` format/parse/rewrite, ED line buffer, DUMP formatting. |
 | `crates/pip` `stat` `dump` `ed` `device` | Transient commands, seeded on the disk as PIP/STAT/DUMP/ED/DEVICE. |
 | `crates/hello` | Demo native program. Prints `Hello from native CP/M!` via BDOS function 9 and exits via function 0. Built as a flat binary. |
@@ -112,7 +129,7 @@ authorship in its banner/help (`HELP` or `?` as the argument).
 | `STAT` | Drive free/used space and file sizes (BDOS 101). | `STAT` · `STAT B:` · `STAT *.TXT` |
 | `DUMP` | Hex dump a file. | `DUMP HELLO.TXT` |
 | `ED` | Classic line editor, for fun and history. Create/edit text on-machine; keeps a `.BAK`. Commands: `#T` type all, `nT`, `nL`/`-nL` move, bare number go to line, `I` insert (^Z line ends), `nK` kill, `Ftext` find, `S/old/new/` substitute, `E` save+exit, `Q` quit, `H` help. | `ED NOTES.TXT` |
-| `DEVICE` | Show/set devices (the CP/M 3 name — no MS-DOS nod). Lists console/keyboard/LST/CON/NUL and drives; sets console font/background colours from a named palette and persists them. | `DEVICE` · `DEVICE CONSOLE COLOR=GREEN ON BLACK` · `DEVICE CONSOLE COLOR=AMBER` · `DEVICE CONSOLE RESET` |
+| `DEVICE` | Show/set devices (the CP/M 3 name — no MS-DOS nod). Lists console/keyboard/LST/CON/NUL and drives; sets console colours from a named palette and font size (scale 1-4), persisted. | `DEVICE` · `DEVICE CONSOLE COLOR=GREEN ON BLACK` · `DEVICE CONSOLE FONT=2` (1-4; LARGE/NORMAL aliases) · `DEVICE CONSOLE RESET` |
 
 Colours: BLACK BLUE GREEN CYAN RED MAGENTA BROWN WHITE GRAY
 BRIGHTBLUE BRIGHTGREEN BRIGHTCYAN BRIGHTRED BRIGHTMAGENTA YELLOW
@@ -121,7 +138,7 @@ screen at once and clears with the new background.
 
 ### DEVICE.CFG
 
-`DEVICE` persists colours in **`A:DEVICE.CFG`** — plain text,
+`DEVICE` persists colours and font size in **`A:DEVICE.CFG`** — plain text,
 easy to read, understand, and edit (ED can edit it on-machine);
 applied at boot before the banner. `#` lines are comments,
 settings are simple `KEY=VALUE` lines, defaults are documented
@@ -129,7 +146,7 @@ in the file itself, and the parser is forgiving: case and spaces
 do not matter, unknown lines are ignored with a warning (shown
 by `DEVICE`), never a failure. When `DEVICE` rewrites the file
 it preserves your comments and other lines, changing only the
-colour values in place. `DEVICE CONSOLE RESET` removes it.
+colour/font values in place. `DEVICE CONSOLE RESET` removes it.
 
 ```
 # CPM64 device configuration
@@ -142,9 +159,12 @@ colour values in place. `DEVICE CONSOLE RESET` removes it.
 # BROWN WHITE GRAY BRIGHTBLUE BRIGHTGREEN BRIGHTCYAN
 # BRIGHTRED BRIGHTMAGENTA YELLOW BRIGHTWHITE AMBER PHOSPHOR
 # Defaults if a line is missing: FOREGROUND=BRIGHTWHITE,
-# BACKGROUND=BLACK (white on black).
+# BACKGROUND=BLACK (white on black), FONT=1.
+# Console font size: CONSOLE.FONT=1 to 4 (glyph scale;
+# 1 normal, 2 large, 3 and 4 bigger, fewer cols/rows).
 CONSOLE.FOREGROUND=GREEN
 CONSOLE.BACKGROUND=BLACK
+CONSOLE.FONT=2
 ```
 
 
@@ -556,8 +576,8 @@ Program memory layout:
 | `0x400000..0x400100` | Zero page (like CP/M page 0). Command tail at `0x400080`: `[len, chars...]` (the default DMA). |
 | `0x400100` | Program entry (flat binary linked here). |
 | `0x400080` | Default DMA (program base + `0x80`). |
-| `0x400100..0x4C0000` | Program image (loader rejects overlap with the heap). |
-| `0x4C0000..0x500000` | Program heap (256 KiB, bump allocator in `cpm64-sys`, zeroed each run). |
+| `0x400100..0x480000` | Program image (loader rejects overlap with the heap). |
+| `0x480000..0x500000` | Program heap (512 KiB, bump allocator in `cpm64-sys`, zeroed each run). |
 | `0x600000..0x610000` | Program stack (64 KiB), RSP starts at `0x610000`. |
 
 BDOS function 0 (system reset) returns to the CCP. A bare `ret`
@@ -597,7 +617,7 @@ offsets will not move:
 | 120 | u64 | `flags` — bit 0: heap-free is live; bit 1: free-RAM estimate is live |
 
 The program region was raised to 1 MiB in v0.4.0 (stack moved to
-0x600000, heap at the region's top 256 KiB); function 100 exists
+0x600000, heap at the region's top 512 KiB); function 100 exists
 so programs can ask instead of assuming any of this. In Rust, `cpm64_sys::get_memory_info()` wraps the
 call and returns a typed `MemoryInfo`. Type `MEMINFO` at the
 prompt to see it on your machine.
@@ -613,11 +633,13 @@ A=0xFF/HL=required size on a too-small buffer).
   read-only, block size, capacity/free/used bytes, directory
   entries total/used, user number. A=0xFE if the drive is absent.
   `cpm64_sys::get_drive_info()`. STAT is built on it.
-* **102 console colours** (32-byte block): op at offset 8
-  (0=get, 1=set, 2=reset white-on-black, 3=clear screen),
-  fg/bg `0xRRGGBB` at offsets 12/16, colours in effect returned
-  there. A=0xFE if the console cannot do colours.
-  `cpm64_sys::get/set/reset_console_colors()`, `clear_screen()`.
+* **102 console colours/font** (32-byte block, layout v2): op at
+  offset 8 (0=get, 1=set colours, 2=reset white-on-black +
+  normal font, 3=clear screen, 4=set font scale), fg/bg
+  `0xRRGGBB` at offsets 12/16, font scale (1/2) at offset 20,
+  values in effect returned there. A=0xFE if unsupported.
+  `cpm64_sys::get/set/reset_console_colors()`, `clear_screen()`,
+  `get/set_font_scale()`.
   DEVICE is built on it.
 
 ## Boot path
@@ -715,8 +737,8 @@ command (rescan) and take the next free letters.
   no ATA/internal/USB filesystem probes clean) lose all changes
   on reboot; ATA, internal, and USB drives persist.
 * **Program size limit.** Images must fit below the heap
-  (entry 0x400100, heap top-of-region at 0x4C0000); larger
-  programs fail to load. Heap is a 256 KiB bump allocator
+  (entry 0x400100, heap top-of-region at 0x480000); larger
+  programs fail to load. Heap is a 512 KiB bump allocator
   (no free; resets each run).
 * **Program frames are leaked.** The bump frame allocator has no
   free; a program's frames are not returned when it exits (the

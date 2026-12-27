@@ -25,8 +25,8 @@ pub extern "C" fn main() -> i32 {
         print_str("DUMP: cannot parse filespec\r\n");
         return 1;
     };
-    let mut buf = alloc::vec![0u8; 512 * 1024];
-    let Some(total) = read_file(&spec, &mut buf) else {
+    // Streaming: no whole-file buffer (512 KiB alloc panicked in v0.4.1).
+    let Some(total) = file_size(&spec) else {
         print_str("DUMP: file not found: ");
         print_str(&spec.display());
         print_str("\r\n");
@@ -34,14 +34,28 @@ pub extern "C" fn main() -> i32 {
     };
     print_str(&spec.display());
     print_str(" (");
-    print_u64(total as u64);
+    print_u64(total);
     print_str(" bytes, record-rounded)\r\n");
-    let mut off = 0;
-    while off < total {
-        let end = (off + 16).min(total);
-        print_str(&dump_line(off, &buf[off..end]));
-        print_str("\r\n");
-        off = end;
+    let Some(mut reader) = FileReader::open(&spec) else {
+        print_str("DUMP: cannot open file\r\n");
+        return 1;
+    };
+    let mut buf = [0u8; 128];
+    let mut off = 0usize;
+    loop {
+        let n = reader.read(&mut buf);
+        if n == 0 {
+            break;
+        }
+        let mut i = 0;
+        while i < n {
+            let end = (i + 16).min(n);
+            print_str(&dump_line(off + i, &buf[i..end]));
+            print_str("\r\n");
+            i = end;
+        }
+        off += n;
     }
+    reader.close();
     0
 }

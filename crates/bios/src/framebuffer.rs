@@ -20,9 +20,14 @@
 //!
 //! # Scrolling
 //!
-//! When the grid scrolls, the whole grid is re-rendered from scratch
-//! (simplest correct approach). A plain character write draws only
-//! that glyph.
+//! When the grid scrolls, the pixel rows are shifted up with a
+//! single overlapping copy (memmove) and only the new bottom row is
+//! cleared — never a full clear + re-render, which on an uncached
+//! framebuffer is slow enough to tear visibly on real hardware
+//! (seen on Brett's Dell, 2026-12-27). `write_str` batches: a
+//! string that scrolls many times moves pixels once at the end.
+//! A plain character write draws only that glyph, with word-sized
+//! pixel writes.
 
 use alloc::vec::Vec;
 use font8x8::{BASIC_FONTS, UnicodeFonts};
@@ -242,6 +247,8 @@ pub struct FramebufferConsole {
     bytes_per_pixel: usize,
     format: PixelFormat,
     grid: TextGrid,
+    /// Glyph scale 1..=4: cell = 8*scale px (DEVICE FONT=n).
+    scale: usize,
 }
 
 impl FramebufferConsole {
@@ -267,19 +274,54 @@ impl FramebufferConsole {
             bytes_per_pixel,
             format,
             grid: TextGrid::new(width / 8, height / 8),
+            scale: 1,
         };
         console.clear();
         console
     }
 
-    /// Number of character columns (`width / 8`).
+    /// Cell size in pixels (8 * font scale).
+    fn cell(&self) -> usize { 8 * self.scale }
+
+    /// Number of character columns at the current font size.
     pub fn cols(&self) -> usize {
-        self.width / 8
+        self.width / self.cell()
     }
 
-    /// Number of character rows (`height / 8`).
+    /// Number of character rows at the current font size.
     pub fn rows(&self) -> usize {
-        self.height / 8
+        self.height / self.cell()
+    }
+
+    /// Current glyph scale (1..=4).
+    pub fn font_scale(&self) -> usize { self.scale }
+
+    /// Set glyph scale (1..=4; other values rejected). The grid
+    /// is resized to the new cols/rows, keeping as much text and
+    /// the colours as fit; cursor clamped; screen repainted.
+    pub fn set_font_scale(&mut self, scale: usize) -> bool {
+        if !(1..=4).contains(&scale) {
+            return false;
+        }
+        if scale == self.scale {
+            return true;
+        }
+        self.scale = scale;
+        let (cols, rows) = (self.cols(), self.rows());
+        let mut grid = TextGrid::new(cols, rows);
+        grid.fg = self.grid.fg;
+        grid.bg = self.grid.bg;
+        for y in 0..rows.min(self.grid.height) {
+            for x in 0..cols.min(self.grid.width) {
+                let cell = self.grid.get(x, y);
+                grid.cells[y * cols + x] = cell;
+            }
+        }
+        grid.cursor_x = self.grid.cursor_x().min(cols.saturating_sub(1));
+        grid.cursor_y = self.grid.cursor_y().min(rows.saturating_sub(1));
+        self.grid = grid;
+        self.render_all();
+        true
     }
 
     /// Read-only access to the underlying text grid.
@@ -306,11 +348,94 @@ impl FramebufferConsole {
             return;
         }
         let bg = self.grid.bg;
-        for y in 0..self.height {
-            for x in 0..self.width {
-                self.write_pixel(x, y, bg);
+        self.fill_rect(0, 0, self.width, self.height, bg);
+    }
+
+    /// Packed little-endian pixel bytes for `color` in this format,
+    /// as a u32 whose low `bytes_per_pixel` bytes are the pixel.
+    fn packed_pixel(&self, color: u32) -> u32 {
+        let r = (color >> 16) & 0xFF;
+        let g = (color >> 8) & 0xFF;
+        let b = color & 0xFF;
+        match self.format {
+            PixelFormat::Rgb => r | (g << 8) | (b << 16) | 0xFF00_0000,
+            PixelFormat::Bgr => b | (g << 8) | (r << 16) | 0xFF00_0000,
+            PixelFormat::U8 | PixelFormat::Unknown => {
+                (r * 77 + g * 150 + b * 29) >> 8
             }
         }
+    }
+
+    fn pixel_writable(&self) -> bool {
+        self.framebuffer_addr != 0
+            && match self.format {
+                PixelFormat::Rgb | PixelFormat::Bgr => {
+                    self.bytes_per_pixel == 3 || self.bytes_per_pixel == 4
+                }
+                PixelFormat::U8 | PixelFormat::Unknown => self.bytes_per_pixel == 1,
+            }
+    }
+
+    /// Fill a pixel rectangle with one colour, word-at-a-time where
+    /// the format allows (4 bpp: one u32 write per pixel instead of
+    /// four byte writes — framebuffer writes are uncached).
+    fn fill_rect(&mut self, x0: usize, y0: usize, w: usize, h: usize, color: u32) {
+        if !self.pixel_writable() {
+            return;
+        }
+        let packed = self.packed_pixel(color);
+        let x1 = (x0 + w).min(self.width);
+        let y1 = (y0 + h).min(self.height);
+        for y in y0..y1 {
+            let row = self.framebuffer_addr + (y * self.stride + x0) * self.bytes_per_pixel;
+            let n = x1.saturating_sub(x0);
+            unsafe {
+                match self.bytes_per_pixel {
+                    4 => {
+                        let dst = row as *mut u32;
+                        for i in 0..n {
+                            dst.add(i).write_volatile(packed);
+                        }
+                    }
+                    3 => {
+                        let dst = row as *mut u8;
+                        let bytes = packed.to_le_bytes();
+                        for i in 0..n {
+                            dst.add(i * 3).write_volatile(bytes[0]);
+                            dst.add(i * 3 + 1).write_volatile(bytes[1]);
+                            dst.add(i * 3 + 2).write_volatile(bytes[2]);
+                        }
+                    }
+                    _ => {
+                        core::ptr::write_bytes(row as *mut u8, packed as u8, n);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Shift the text-area pixels up by `lines` character rows with
+    /// one overlapping copy per scanline (memmove semantics via
+    /// `ptr::copy`, correct for the overlap), then clear the freed
+    /// bottom rows to the background. This replaces the old
+    /// clear-everything-and-redraw-every-glyph scroll.
+    fn scroll_pixels(&mut self, lines: usize) {
+        if lines == 0 || !self.pixel_writable() || self.rows() == 0 {
+            return;
+        }
+        let text_h = self.rows() * self.cell();
+        let shift = (lines * self.cell()).min(text_h);
+        let row_bytes = self.width * self.bytes_per_pixel;
+        let stride_bytes = self.stride * self.bytes_per_pixel;
+        if shift < text_h {
+            for y in 0..(text_h - shift) {
+                let dst = (self.framebuffer_addr + y * stride_bytes) as *mut u8;
+                let src = (self.framebuffer_addr + (y + shift) * stride_bytes) as *const u8;
+                unsafe { core::ptr::copy(src, dst, row_bytes) };
+            }
+        }
+        let bg = self.grid.bg;
+        self.fill_rect(0, text_h - shift, self.width, shift, bg);
     }
 
     /// Write one character: updates the grid and draws the glyph
@@ -324,7 +449,11 @@ impl FramebufferConsole {
         let will_scroll = self.will_scroll(ch);
         self.grid.put_char(ch);
         if will_scroll {
-            self.render_all();
+            // Grid already shifted; shift pixels to match and redraw
+            // only the bottom row (the character that wrapped, if
+            // any, landed there).
+            self.scroll_pixels(1);
+            self.redraw_rows(self.rows() - 1, self.rows());
         } else if ch != '\n' && ch != '\r' {
             // Printable char (or tab spaces, which are blank and need
             // no drawing): draw just this glyph at its old position.
@@ -335,10 +464,50 @@ impl FramebufferConsole {
         }
     }
 
-    /// Write a whole string.
+    /// Write a whole string, batching scrolls: the grid updates per
+    /// character, but pixel rows move once at the end no matter how
+    /// many lines scrolled, and only the newly exposed bottom rows
+    /// are redrawn. Long output (TYPE, DIR) no longer repaints the
+    /// screen per line.
     pub fn write_str(&mut self, s: &str) {
-        for ch in s.chars() {
-            self.write_char(ch);
+        self.write_bytes(s.as_bytes());
+    }
+
+    /// Byte form of `write_str` (console output is bytes; each byte
+    /// is one glyph cell).
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        let mut pending_scrolls = 0usize;
+        for &b in bytes {
+            let ch = b as char;
+            if self.will_scroll(ch) {
+                self.grid.put_char(ch);
+                pending_scrolls += 1;
+            } else if pending_scrolls == 0 {
+                self.write_char(ch);
+            } else {
+                // Position will shift with the pending scroll; the
+                // bottom-row redraw at the end covers it.
+                self.grid.put_char(ch);
+            }
+        }
+        if pending_scrolls > 0 {
+            if pending_scrolls >= self.rows() {
+                self.render_all();
+            } else {
+                self.scroll_pixels(pending_scrolls);
+                let first = self.rows() - pending_scrolls - 1;
+                self.redraw_rows(first, self.rows());
+            }
+        }
+    }
+
+    /// Redraw character rows `first..last` from the grid.
+    fn redraw_rows(&mut self, first: usize, last: usize) {
+        for y in first..last.min(self.rows()) {
+            for x in 0..self.cols() {
+                let cell = self.grid.get(x, y);
+                self.draw_cell(x, y, cell);
+            }
         }
     }
 
@@ -369,19 +538,16 @@ impl FramebufferConsole {
 
     /// Redraw every cell from the grid.
     fn render_all(&mut self) {
-        // Clear the pixel area first so scrolled-away glyphs do not
-        // leave stale pixels (cells are redrawn over it anyway).
-        if self.framebuffer_addr != 0 && self.bytes_per_pixel != 0 {
-            let bg = self.grid.bg;
-            for y in 0..self.height {
-                for x in 0..self.width {
-                    self.write_pixel(x, y, bg);
-                }
-            }
-        }
+        let bg = self.grid.bg;
+        self.fill_rect(0, 0, self.width, self.height, bg);
         for y in 0..self.rows() {
             for x in 0..self.cols() {
                 let cell = self.grid.get(x, y);
+                // Blank cells on the current background are already
+                // correct after the fill; skip their glyph writes.
+                if cell.ch == ' ' && cell.bg == bg {
+                    continue;
+                }
                 self.draw_cell(x, y, cell);
             }
         }
@@ -390,10 +556,37 @@ impl FramebufferConsole {
     /// Draw one 8x8 glyph cell at character position (`cx`, `cy`).
     fn draw_cell(&mut self, cx: usize, cy: usize, cell: Cell) {
         let glyph = BASIC_FONTS.get(cell.ch).unwrap_or([0u8; 8]);
-        let px0 = cx * 8;
-        let py0 = cy * 8;
+        let scale = self.scale;
+        let px0 = cx * 8 * scale;
+        let py0 = cy * 8 * scale;
         // font8x8 stores each glyph row as a byte; bit N is the pixel
         // in column N (bit 0 = leftmost pixel).
+        if self.pixel_writable() && self.bytes_per_pixel == 4 {
+            let fg = self.packed_pixel(cell.fg);
+            let bg = self.packed_pixel(cell.bg);
+            for row in 0..8usize {
+                let bits = glyph[row];
+                for sy in 0..scale {
+                    let y = py0 + row * scale + sy;
+                    if y >= self.height {
+                        break;
+                    }
+                    let dst = (self.framebuffer_addr
+                        + (y * self.stride + px0) * 4) as *mut u32;
+                    for col in 0..8usize {
+                        let v = if bits & (1u8 << col) != 0 { fg } else { bg };
+                        for sx in 0..scale {
+                            let x = col * scale + sx;
+                            if px0 + x >= self.width {
+                                break;
+                            }
+                            unsafe { dst.add(x).write_volatile(v) };
+                        }
+                    }
+                }
+            }
+            return;
+        }
         for row in 0..8usize {
             let bits = glyph[row];
             for col in 0..8usize {
@@ -402,7 +595,11 @@ impl FramebufferConsole {
                 } else {
                     cell.bg
                 };
-                self.write_pixel(px0 + col, py0 + row, color);
+                for sy in 0..scale {
+                    for sx in 0..scale {
+                        self.write_pixel(px0 + col * scale + sx, py0 + row * scale + sy, color);
+                    }
+                }
             }
         }
     }
@@ -656,6 +853,73 @@ mod tests {
         };
         assert!(row_has_colour(0), "top row must still show 'H'");
         assert!(!row_has_colour(8), "bottom row must be blank after scroll");
+    }
+
+    #[test]
+    fn console_batched_scroll_matches_char_by_char() {
+        // 8 cols x 4 rows; text scrolls several times. The batched
+        // write_str (one pixel memmove) must produce byte-identical
+        // pixels to writing char by char (scroll per line).
+        let (width, height, bpp) = (64usize, 32usize, 4usize);
+        let text = "line one\nline two\nline 3\nline 4\nline 5\nlast";
+        let mut fb1 = fake_fb(width, height, bpp);
+        let mut con1 = FramebufferConsole::new(
+            fb1.as_mut_ptr() as usize, width, height, width, bpp, PixelFormat::Rgb);
+        con1.write_str(text);
+        let mut fb2 = fake_fb(width, height, bpp);
+        let mut con2 = FramebufferConsole::new(
+            fb2.as_mut_ptr() as usize, width, height, width, bpp, PixelFormat::Rgb);
+        for ch in text.chars() {
+            con2.write_char(ch);
+        }
+        assert_eq!(fb1, fb2);
+        assert_eq!(con1.grid().get(0, 3).ch, 'l'); // "last" on bottom row
+    }
+
+    #[test]
+    fn console_scroll_with_stride_padding() {
+        // Stride wider than width: scroll must copy only width pixels
+        // per scanline and leave padding untouched.
+        let (width, height, stride, bpp) = (32usize, 24usize, 40usize, 4usize);
+        let mut fb = vec![0xABu8; stride * height * bpp];
+        let mut con = FramebufferConsole::new(
+            fb.as_mut_ptr() as usize, width, height, stride, bpp, PixelFormat::Bgr);
+        con.write_str("aaa\nbbb\nccc\nddd\n");
+        // Padding column (x=39) still sentinel on every row.
+        for y in 0..height {
+            assert_eq!(fb[(y * stride + 39) * bpp], 0xAB);
+        }
+        assert_eq!(con.grid().get(0, 0).ch, 'c');
+        assert_eq!(con.grid().get(0, 1).ch, 'd');
+        assert_eq!(con.grid().get(0, 2).ch, ' ');
+    }
+
+    #[test]
+    fn console_large_font_scales_and_scrolls() {
+        // 64x32 px: normal 8x4, large 4x2.
+        let (width, height, bpp) = (64usize, 32usize, 4usize);
+        let mut fb = fake_fb(width, height, bpp);
+        let mut con = FramebufferConsole::new(
+            fb.as_mut_ptr() as usize, width, height, width, bpp, PixelFormat::Rgb);
+        assert_eq!((con.cols(), con.rows(), con.font_scale()), (8, 4, 1));
+        assert!(con.set_font_scale(2));
+        assert_eq!((con.cols(), con.rows(), con.font_scale()), (4, 2, 2));
+        assert!(con.set_font_scale(3));
+        assert_eq!((con.cols(), con.rows()), (2, 1));
+        assert!(con.set_font_scale(2));
+        assert!(!con.set_font_scale(5));
+        assert!(!con.set_font_scale(0));
+        con.write_str("H\nH\n"); // scroll at large font
+        assert_eq!(con.grid().get(0, 0).ch, 'H');
+        assert_eq!(con.grid().get(0, 1).ch, ' ');
+        // 'H' glyph pixel (0,0) scaled to 2x2 block: (1,1) lit.
+        let o = (width + 1) * bpp;
+        assert_eq!(&fb[o..o + 3], &[0xFF, 0xFF, 0xFF]);
+        // Bottom character row (pixel rows 16..32) blank.
+        assert!(fb[16 * width * bpp..].chunks_exact(bpp).all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0));
+        assert!(con.set_font_scale(1));
+        assert_eq!((con.cols(), con.rows()), (8, 4));
+        assert_eq!(con.grid().get(0, 0).ch, 'H');
     }
 
     #[test]

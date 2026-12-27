@@ -51,7 +51,18 @@ pub extern "C" fn main() -> i32 {
         print_str("ED: cannot parse filespec\r\n");
         return 1;
     };
-    let mut raw = alloc::vec![0u8; 256 * 1024];
+    // Cap well inside the program heap: v0.4.1 allocated 256 KiB
+    // against a 256 KiB heap and panicked before the first prompt.
+    const ED_MAX_FILE: u64 = 128 * 1024;
+    if let Some(size) = file_size(&spec) {
+        if size > ED_MAX_FILE {
+            print_str("ED: file too large to edit (over 128K): ");
+            print_str(&spec.display());
+            print_str("\r\n");
+            return 1;
+        }
+    }
+    let mut raw = alloc::vec![0u8; ED_MAX_FILE as usize];
     let mut buffer = match read_file(&spec, &mut raw) {
         Some(n) => {
             let text = String::from_utf8_lossy(&raw[..n]).into_owned();

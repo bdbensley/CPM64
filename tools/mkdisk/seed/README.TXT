@@ -1,4 +1,4 @@
-CPM64 disk image (v0.4.0)
+CPM64 disk image (v0.4.2)
 ==================================
 
 This disk was built by mkdisk for the bare-metal 64-bit CP/M
@@ -29,8 +29,9 @@ Files on this disk:
   STAT       - drive free/used and file sizes: STAT, STAT *.TXT
   DUMP       - hex dump: DUMP HELLO.TXT
   ED         - classic line editor: ED NOTES.TXT (H for help)
-  DEVICE     - devices and console colours:
+  DEVICE     - devices, console colours and font size:
                DEVICE CONSOLE COLOR=GREEN ON BLACK
+               DEVICE CONSOLE FONT=2 (size 1 to 4; LARGE=2)
                DEVICE CONSOLE RESET
   DEVICE.CFG - created by DEVICE on A:; plain text, edit with ED
 

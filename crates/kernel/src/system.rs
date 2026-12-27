@@ -208,9 +208,7 @@ impl<'a> KernelSystem<'a> {
 impl<'a> System for KernelSystem<'a> {
     fn print_str(&mut self, s: &str) {
         bdos_lock(|bdos| {
-            for b in s.bytes() {
-                bdos.console_output(b);
-            }
+            bdos.console_output_bytes(s.as_bytes());
         });
     }
 

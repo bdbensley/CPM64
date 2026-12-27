@@ -1,5 +1,5 @@
 [package]
 name = "cpm64-util"
-version = "0.4.0"
+version = "0.4.2"
 edition = "2021"
 description = "Pure, host-testable helpers for CPM64 transient commands (parsers, palette, ED buffer)"
