@@ -838,6 +838,23 @@ trademark of its respective owner.
 Support the efforts by contributions to Venmo @Brett-Bensley-2, or
 PayPal https://www.paypal.me/BrettBensley or bdbensley@gmail.com
 
+## Terms of use - please read
+
+**WARNING: `INSTALL` and the install scripts/images erase the target
+disk or stick completely** - files, partitions, and any other
+operating system on it. There is no dual-boot support and no undo;
+choosing the wrong target can erase your main system.
+
+CPM64 is provided free of charge, "as is," with no warranty of any
+kind, and you use it at your own risk. Back up everything you cannot
+afford to lose, verify the target and your backups before installing,
+and try it first on spare hardware. To the fullest extent permitted
+by law, Brett Bensley, Mark Bensley, and Bensley Computers are not
+liable for lost or corrupted data, erased disks, or other damages
+arising from its use. The full terms are in [`TERMS.txt`](TERMS.txt);
+by installing or using CPM64 you accept them. The MIT/Apache-2.0
+license files still govern your rights in the source code.
+
 ## License
 
 CP/M64-native is dual-licensed under the MIT License and the Apache
