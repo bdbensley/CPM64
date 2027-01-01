@@ -1,6 +1,6 @@
 [package]
 name = "meminfo"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2021"
 description = "Demo program printing BDOS function 100 memory information"
 

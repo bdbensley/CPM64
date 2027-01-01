@@ -13,6 +13,8 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub mod fat;
+
 /// Tribute line printed by every transient's banner/help.
 pub const TRIBUTE: &str = "In tribute to Gary Kildall (1942-1994), creator of CP/M.";
 /// Authorship line printed by every transient's banner/help.
@@ -140,7 +142,7 @@ fn expand_wild(part: &str, width: usize) -> Option<String> {
                 out.push('?');
             }
         } else {
-            if !(ch.is_ascii_alphanumeric() || matches!(ch, '?' | '_' | '-' | '$')) {
+            if !(ch.is_ascii_alphanumeric() || matches!(ch, '?' | '_' | '-' | '$' | '~')) {
                 return None;
             }
             out.push(ch.to_ascii_uppercase());

@@ -1,0 +1,5 @@
+[package]
+name = "cpm64-basic"
+version = "0.5.0"
+edition = "2021"
+description = "CPM64 BASIC-E style language core: parser, bytecode compiler and VM (host-testable)"

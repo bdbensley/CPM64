@@ -43,7 +43,7 @@ OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
 
 BASE_EXPECTED = [
-    ("banner", "CPM64 v0.3.1"),
+    ("banner", "CPM64 v0.5.0"),
     ("prompt", "A>"),
     ("dir hello.txt", "HELLO.TXT"),
     ("dir readme.txt", "README.TXT"),

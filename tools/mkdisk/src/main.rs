@@ -14,6 +14,8 @@ use std::process::ExitCode;
 
 const HELLO_TXT: &[u8] = include_bytes!("../seed/HELLO.TXT");
 const README_TXT: &[u8] = include_bytes!("../seed/README.TXT");
+const HELLO_BAS: &[u8] = include_bytes!("../seed/HELLO.BAS");
+const DEMO_BAS: &[u8] = include_bytes!("../seed/DEMO.BAS");
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
@@ -38,6 +40,14 @@ fn run() -> Result<(), String> {
     fs.write("README.TXT", 0, README_TXT)
         .map_err(|e| format!("writing README.TXT failed: {e:?}"))?;
     written.push(("README.TXT".to_string(), README_TXT.len() as u64));
+
+    fs.write("HELLO.BAS", 0, HELLO_BAS)
+        .map_err(|e| format!("writing HELLO.BAS failed: {e:?}"))?;
+    written.push(("HELLO.BAS".to_string(), HELLO_BAS.len() as u64));
+
+    fs.write("DEMO.BAS", 0, DEMO_BAS)
+        .map_err(|e| format!("writing DEMO.BAS failed: {e:?}"))?;
+    written.push(("DEMO.BAS".to_string(), DEMO_BAS.len() as u64));
 
     for path in &args[2..] {
         let stem = std::path::Path::new(path)

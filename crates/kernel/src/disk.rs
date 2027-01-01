@@ -388,10 +388,10 @@ fn try_usb(device: &StorageDevice) -> (BootDrive, bool) {
     (boot, false)
 }
 
-/// Build a boot drive for a newly appeared USB storage LUN (rescan
-/// path): same probing as at boot.
-pub fn usb_boot_drive(device: &StorageDevice) -> BootDrive {
-    try_usb(device).0
+/// As [`usb_boot_drive`], also reporting whether a CP/M
+/// filesystem mounted (false = FORMAT/IMPORT-EXPORT candidate).
+pub fn usb_boot_drive_mounted(device: &StorageDevice) -> (BootDrive, bool) {
+    try_usb(device)
 }
 
 /// Try one internal disk: CP/M filesystem at sector 0 first

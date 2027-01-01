@@ -33,13 +33,40 @@ use cpmfs::{CpmFs, Disk, INSTALL_CPM_LBA};
 use spin::Mutex;
 
 /// Which raw disk backs each drive letter (for post-install
-/// remount). Registered at boot and on USB rescan.
-static LETTER_RAW: Mutex<[Option<RawId>; 26]> = Mutex::new([None; 26]);
+/// remount), and whether that letter holds a mounted CP/M
+/// filesystem (for IMPORT/EXPORT: such devices are never
+/// offered as raw FAT candidates). Registered at boot and on
+/// USB rescan.
+static LETTER_RAW: Mutex<[Option<(RawId, bool)>; 26]> = Mutex::new([None; 26]);
 
-pub fn register_letter(letter: u8, raw: Option<RawId>) {
+pub fn register_letter(letter: u8, raw: Option<RawId>, cpm_mounted: bool) {
     if (letter as usize) < 26 {
-        LETTER_RAW.lock()[letter as usize] = raw;
+        LETTER_RAW.lock()[letter as usize] = raw.map(|id| (id, cpm_mounted));
     }
+}
+
+/// Raw disks backing mounted CP/M drive letters. BDOS function
+/// 103 (IMPORT/EXPORT) never offers these: the system/boot
+/// volume and CP/M data sticks are untouchable as "FAT".
+/// Raw disk registered for a letter, if any.
+pub fn letter_raw(letter: u8) -> Option<RawId> {
+    LETTER_RAW
+        .lock()
+        .get(letter as usize)
+        .copied()
+        .flatten()
+        .map(|(id, _)| id)
+}
+
+pub fn cpm_mounted_raws() -> Vec<RawId> {
+    LETTER_RAW
+        .lock()
+        .iter()
+        .filter_map(|slot| match slot {
+            Some((id, true)) => Some(*id),
+            _ => None,
+        })
+        .collect()
 }
 
 /// One raw disk in the installer's numbered list.
@@ -309,7 +336,7 @@ pub fn install_execute(n: u32) -> Vec<String> {
     let letters: Vec<u8> = {
         let map = LETTER_RAW.lock();
         (0..26u8)
-            .filter(|&l| map[l as usize] == Some(target))
+            .filter(|&l| matches!(map[l as usize], Some((id, _)) if id == target))
             .collect()
     };
     for letter in letters {
@@ -340,6 +367,7 @@ pub fn install_execute(n: u32) -> Vec<String> {
         crate::bdos_lock(|bdos| {
             bdos.mount_drive(letter, fs, entry.kind, label);
         });
+        register_letter(letter, Some(target), true);
         lines.push(alloc::format!(
             "Drive {}: remounted from installed filesystem",
             (b'A' + letter) as char

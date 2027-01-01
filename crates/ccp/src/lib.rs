@@ -4,7 +4,9 @@
 //! trait (implemented by the kernel on top of the BDOS), so it can be
 //! host-tested with a fake system.
 //!
-//! Built-ins: DIR, ERA, REN, TYPE, SAVE, USER, DRIVES,
+//! Built-ins: DIR, ERA, REN, TYPE (stops at ^Z, sanitises
+//! control/high-bit bytes, pages every 22 lines with --More--,
+//! Ctrl-C/Escape breaks out), SAVE, USER, DRIVES,
 //! FORMAT (`FORMAT d:`, asks for confirmation before erasing),
 //! USB (rescan/report USB devices), INSTALL (list raw disks /
 //! install onto an internal disk, typed ERASE confirmation),
@@ -59,6 +61,28 @@ pub trait System {
     /// Read a line from the console (backspace + echo handled), without
     /// the trailing CR. Returns the number of bytes placed in `buf`.
     fn read_line(&mut self, buf: &mut [u8]) -> usize;
+    /// Non-blocking key check: one waiting key byte, or None.
+    /// TYPE polls this between chunks/lines so Ctrl-C (0x03) or
+    /// Escape (0x1B) breaks out of a long file. The default never
+    /// reports a key, so existing implementors compile unchanged
+    /// (TYPE then breaks only at its --More-- prompts).
+    fn poll_key(&mut self) -> Option<u8> {
+        None
+    }
+    /// Blocking read of one key byte, without echo. TYPE's
+    /// --More-- prompt waits on this (Space/Enter continue,
+    /// Q/Escape/Ctrl-C stop). The default reads a whole line and
+    /// returns its first byte (CR for an empty line, i.e. Enter),
+    /// so existing implementors compile unchanged.
+    fn wait_key(&mut self) -> u8 {
+        let mut buf = [0u8; 128];
+        let n = self.read_line(&mut buf);
+        if n > 0 {
+            buf[0]
+        } else {
+            b'\r'
+        }
+    }
     /// List files matching `pattern` (None = "*.*") on `drive`
     /// (None = current). Returns the filenames found.
     fn dir(&mut self, drive: Option<u8>, pattern: Option<&str>) -> Vec<String>;
@@ -210,6 +234,124 @@ impl<S: System> Ccp<S> {
         }
     }
 
+    /// TYPE a file's bytes, safely and breakably:
+    ///
+    /// * stops at the CP/M end-of-text mark ^Z (0x1A); record
+    ///   padding after it is never shown;
+    /// * LF-only line endings become CRLF (an existing CRLF is
+    ///   not doubled, a lone CR also ends a line);
+    /// * tab is kept; every other control byte, DEL, and
+    ///   high-bit byte is shown as `.` instead of going raw to
+    ///   the console, so a binary file cannot wedge the display;
+    /// * pages every 22 lines with a `--More--` prompt
+    ///   (Space/Enter for the next page, Q/Escape/Ctrl-C to
+    ///   stop; other keys are ignored), unless nothing but ^Z
+    ///   padding remains;
+    /// * polls for Ctrl-C/Escape after every line and every
+    ///   512-byte chunk, so even one very long line can be
+    ///   broken out of. Other keys polled mid-output are
+    ///   discarded.
+    fn type_data(&mut self, data: &[u8]) {
+        const PAGE_LINES: usize = 22;
+        const CHUNK: usize = 512;
+        let mut out: Vec<u8> = Vec::new();
+        let mut lines_on_page = 0usize;
+        let mut after_cr = false;
+        let mut stopped_at_more = false;
+        let mut i = 0usize;
+        'outer: while i < data.len() {
+            let b = data[i];
+            i += 1;
+            match b {
+                0x1A => break, // ^Z: CP/M end of text
+                b'\r' | b'\n' => {
+                    if b == b'\n' && after_cr {
+                        after_cr = false;
+                        continue; // second half of a CRLF
+                    }
+                    after_cr = b == b'\r';
+                    out.extend_from_slice(b"\r\n");
+                    lines_on_page += 1;
+                    if !self.type_flush_poll(&mut out) {
+                        break 'outer;
+                    }
+                    // Anything left to show? The LF half of this
+                    // line's own CRLF does not count, nor does ^Z
+                    // padding after it.
+                    let rest = &data[i..];
+                    let rest = if after_cr && rest.first() == Some(&b'\n') {
+                        &rest[1..]
+                    } else {
+                        rest
+                    };
+                    let more_text =
+                        rest.iter().take_while(|&&x| x != 0x1A).next().is_some();
+                    if lines_on_page >= PAGE_LINES && more_text {
+                        if !self.type_more() {
+                            stopped_at_more = true;
+                            break 'outer;
+                        }
+                        lines_on_page = 0;
+                    }
+                }
+                b'\t' => {
+                    after_cr = false;
+                    out.push(b'\t');
+                }
+                0x20..=0x7E => {
+                    after_cr = false;
+                    out.push(b);
+                }
+                _ => {
+                    // Other controls / DEL / high-bit: placeholder.
+                    after_cr = false;
+                    out.push(b'.');
+                }
+            }
+            if out.len() >= CHUNK && !self.type_flush_poll(&mut out) {
+                break;
+            }
+        }
+        if !out.is_empty() {
+            self.sys.print_bytes(&out);
+        }
+        // The --More-- stop path already ended its line; every
+        // other ending gets the CRLF TYPE has always printed.
+        if !stopped_at_more {
+            self.sys.print_str("\r\n");
+        }
+    }
+
+    /// Flush one TYPE chunk (batched, so the console scrolls and
+    /// blits once per chunk) and poll the break keys. False means
+    /// Ctrl-C or Escape was pressed: stop typing.
+    fn type_flush_poll(&mut self, out: &mut Vec<u8>) -> bool {
+        if !out.is_empty() {
+            self.sys.print_bytes(out);
+            out.clear();
+        }
+        !matches!(self.sys.poll_key(), Some(0x03) | Some(0x1B))
+    }
+
+    /// The --More-- prompt. True = show the next page (prompt
+    /// erased), False = stop (prompt erased, line ended).
+    fn type_more(&mut self) -> bool {
+        self.sys.print_str("--More--");
+        loop {
+            match self.sys.wait_key() {
+                b' ' | b'\r' | b'\n' => {
+                    self.sys.print_str("\r        \r");
+                    return true;
+                }
+                b'q' | b'Q' | 0x1B | 0x03 => {
+                    self.sys.print_str("\r        \r\n");
+                    return false;
+                }
+                _ => {} // ignore other keys, keep waiting
+            }
+        }
+    }
+
     /// Execute one command line. Returns Exit for BYE.
     pub fn execute(&mut self, line: &str) -> CcpAction {
         let line = line.trim();
@@ -298,12 +440,7 @@ impl<S: System> Ccp<S> {
                     self.sys.print_str("No file specified\r\n");
                 } else {
                     match self.sys.read_file(drive, name) {
-                        Some(data) => {
-                            // One batched write: the console scrolls
-                            // in its shadow and blits VRAM once.
-                            self.sys.print_bytes(&data);
-                            self.sys.print_str("\r\n");
-                        }
+                        Some(data) => self.type_data(&data),
                         None => self.sys.print_str("File not found\r\n"),
                     }
                 }
@@ -490,6 +627,12 @@ mod tests {
         pub install_calls: Vec<u32>,
         /// If set, install_target fails with this message.
         pub install_error: Option<String>,
+        /// Scripted poll_key results, in order (then None).
+        pub poll_keys: Vec<Option<u8>>,
+        /// Scripted wait_key bytes, in order (then Space, so a
+        /// --More-- prompt in a test that did not script one
+        /// continues instead of hanging).
+        pub wait_keys: Vec<u8>,
     }
 
     impl FakeSystem {
@@ -513,6 +656,8 @@ mod tests {
                 usb_lines: vec!["USB: fake device".to_string()],
                 install_calls: Vec::new(),
                 install_error: None,
+                poll_keys: Vec::new(),
+                wait_keys: Vec::new(),
             }
         }
         pub fn out_str(&self) -> String {
@@ -578,6 +723,20 @@ mod tests {
             let n = line.len().min(buf.len());
             buf[..n].copy_from_slice(&line.as_bytes()[..n]);
             n
+        }
+        fn poll_key(&mut self) -> Option<u8> {
+            if self.poll_keys.is_empty() {
+                None
+            } else {
+                self.poll_keys.remove(0)
+            }
+        }
+        fn wait_key(&mut self) -> u8 {
+            if self.wait_keys.is_empty() {
+                b' '
+            } else {
+                self.wait_keys.remove(0)
+            }
         }
         fn dir(&mut self, drive: Option<u8>, pattern: Option<&str>) -> Vec<String> {
             let drive = self.resolve(drive);
@@ -747,6 +906,120 @@ mod tests {
         let mut c = ccp();
         c.execute("TYPE HELLO.TXT");
         assert!(c.sys.out_str().contains("Hello from drive A!"));
+    }
+
+    /// "L01\r\nL02\r\n..." for `n` lines, for paging tests.
+    fn numbered_lines(n: usize) -> Vec<u8> {
+        let mut data = Vec::new();
+        for i in 1..=n {
+            data.extend_from_slice(alloc::format!("L{:02}\r\n", i).as_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn type_stops_at_ctrl_z() {
+        let mut c = ccp();
+        c.sys.put(0, "PAD.TXT", b"hello\x1aSECRET PADDING".to_vec());
+        c.execute("TYPE PAD.TXT");
+        let out = c.sys.out_str();
+        assert!(out.contains("hello"), "out={:?}", out);
+        assert!(!out.contains("SECRET"), "out={:?}", out);
+    }
+
+    #[test]
+    fn type_lf_only_becomes_crlf_and_crlf_not_doubled() {
+        let mut c = ccp();
+        c.sys.put(0, "LF.TXT", b"a\nb\r\nc\rd".to_vec());
+        c.execute("TYPE LF.TXT");
+        let out = c.sys.out_str();
+        assert!(out.contains("a\r\nb\r\nc\r\nd"), "out={:?}", out);
+        assert!(!out.contains("\r\r"), "out={:?}", out);
+        assert!(!out.contains("\n\n"), "out={:?}", out);
+    }
+
+    #[test]
+    fn type_sanitises_controls_and_high_bit_keeps_tab() {
+        let mut c = ccp();
+        c.sys
+            .put(0, "BIN.TXT", b"a\x00\x07\x7f\x80\xff\tb".to_vec());
+        c.execute("TYPE BIN.TXT");
+        // NUL, BEL, DEL, 0x80, 0xFF each become '.', tab survives,
+        // and nothing non-ASCII reaches the console.
+        assert!(c.sys.out_str().contains("a.....\tb"), "out={:?}", c.sys.out_str());
+        assert!(c.sys.output.iter().all(|&b| b < 0x80));
+    }
+
+    #[test]
+    fn type_pages_every_22_lines_and_q_stops() {
+        let mut c = ccp();
+        c.sys.put(0, "LONG.TXT", numbered_lines(50));
+        c.sys.wait_keys = vec![b' ', b'q'];
+        c.execute("TYPE LONG.TXT");
+        let out = c.sys.out_str();
+        assert!(out.contains("L01") && out.contains("L22"), "out={:?}", out);
+        assert!(out.contains("L23") && out.contains("L44"), "out={:?}", out);
+        assert!(!out.contains("L45"), "Q must stop: out={:?}", out);
+        assert_eq!(out.matches("--More--").count(), 2, "out={:?}", out);
+    }
+
+    #[test]
+    fn type_more_enter_continues_and_ctrl_c_stops() {
+        let mut c = ccp();
+        c.sys.put(0, "LONG.TXT", numbered_lines(30));
+        c.sys.wait_keys = vec![b'\r'];
+        c.execute("TYPE LONG.TXT");
+        let out = c.sys.out_str();
+        assert!(out.contains("L30"), "Enter continues: out={:?}", out);
+        assert_eq!(out.matches("--More--").count(), 1, "out={:?}", out);
+
+        let mut c = ccp();
+        c.sys.put(0, "LONG.TXT", numbered_lines(30));
+        c.sys.wait_keys = vec![0x03]; // Ctrl-C at the prompt
+        c.execute("TYPE LONG.TXT");
+        let out = c.sys.out_str();
+        assert!(out.contains("L22"), "out={:?}", out);
+        assert!(!out.contains("L23"), "Ctrl-C must stop: out={:?}", out);
+    }
+
+    #[test]
+    fn type_exactly_one_page_does_not_prompt() {
+        let mut c = ccp();
+        c.sys.put(0, "PAGE.TXT", numbered_lines(22));
+        c.execute("TYPE PAGE.TXT");
+        let out = c.sys.out_str();
+        assert!(out.contains("L22"), "out={:?}", out);
+        assert!(!out.contains("--More--"), "out={:?}", out);
+        // 22 lines then ^Z padding: still no prompt.
+        let mut data = numbered_lines(22);
+        data.extend_from_slice(b"\x1a\x1a\x1a");
+        c.sys.put(0, "PAGE.TXT", data);
+        c.sys.output.clear();
+        c.execute("TYPE PAGE.TXT");
+        assert!(!c.sys.out_str().contains("--More--"));
+    }
+
+    #[test]
+    fn type_poll_ctrl_c_breaks_long_single_line() {
+        let mut c = ccp();
+        c.sys.put(0, "WIDE.TXT", vec![b'x'; 5000]);
+        // First 512-byte chunk passes, Ctrl-C lands at the second.
+        c.sys.poll_keys = vec![None, Some(0x03)];
+        c.execute("TYPE WIDE.TXT");
+        let shown = c.sys.output.iter().filter(|&&b| b == b'x').count();
+        assert_eq!(shown, 1024, "stopped after two chunks");
+    }
+
+    #[test]
+    fn type_poll_escape_breaks_between_lines() {
+        let mut c = ccp();
+        c.sys.put(0, "LONG.TXT", numbered_lines(30));
+        c.sys.poll_keys = vec![None, None, Some(0x1B)];
+        c.execute("TYPE LONG.TXT");
+        let out = c.sys.out_str();
+        assert!(out.contains("L03"), "out={:?}", out);
+        assert!(!out.contains("L04"), "Esc must stop: out={:?}", out);
+        assert!(!out.contains("--More--"), "out={:?}", out);
     }
 
     #[test]

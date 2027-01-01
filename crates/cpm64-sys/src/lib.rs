@@ -117,14 +117,43 @@ pub fn print_char(ch: u8) {
     bdos(2, ch as u64, 0);
 }
 
-/// Print a string (BDOS function 9). The string is copied to a
-/// `$`-terminated stack buffer (max 254 chars; longer strings are cut).
+/// Print a string exactly as given, any length. BDOS function 9
+/// takes a `$`-terminated string, so a `$` inside the text would
+/// end the print early (BASIC LIST of `20 F$="R.TXT"` merged into
+/// the next line that way). Print each `$`-free segment with
+/// function 9 and each `$` itself with function 2.
 pub fn print_str(s: &str) {
-    let mut buf = [0u8; 256];
-    let n = s.len().min(254);
-    buf[..n].copy_from_slice(&s.as_bytes()[..n]);
-    buf[n] = b'$';
-    bdos(9, buf.as_ptr() as u64, 0);
+    print_bytes(s.as_bytes());
+}
+
+/// Print raw bytes exactly as given; see [`print_str`] for why
+/// `$` bytes get their own BDOS function 2 call.
+pub fn print_bytes(bytes: &[u8]) {
+    let mut rest = bytes;
+    loop {
+        match rest.iter().position(|b| *b == b'$') {
+            Some(at) => {
+                print_segment(&rest[..at]);
+                print_char(b'$');
+                rest = &rest[at + 1..];
+            }
+            None => {
+                print_segment(rest);
+                return;
+            }
+        }
+    }
+}
+
+/// One `$`-free segment via BDOS function 9, chunked to the
+/// 254-char stack buffer.
+fn print_segment(bytes: &[u8]) {
+    for chunk in bytes.chunks(254) {
+        let mut buf = [0u8; 256];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        buf[chunk.len()] = b'$';
+        bdos(9, buf.as_ptr() as u64, 0);
+    }
 }
 
 /// Read one console character, echoed (BDOS function 1).
@@ -759,6 +788,11 @@ pub fn file_size(spec: &cpm64_util::Filespec) -> Option<u64> {
     fcb.compute_size_records().map(|r| r as u64 * 128)
 }
 
+/// Delete a file. True if it existed and was deleted.
+pub fn delete_file(spec: &cpm64_util::Filespec) -> bool {
+    Fcb::from_filespec(spec).delete()
+}
+
 /// Write a whole file, replacing any existing one. Data is padded
 /// to a 128-byte record with ^Z (text) — callers wanting binary
 /// padding pass pre-padded data. Returns false on error.
@@ -914,6 +948,98 @@ pub fn reset_console_colors() -> Option<(u32, u32)> {
 /// Clear the screen with the current background colour.
 pub fn clear_screen() {
     let _ = console_colors_op(3, 0, 0);
+}
+
+
+/// BDOS function 103: raw removable-device sectors (IMPORT/EXPORT).
+/// Only USB storage that is not a mounted CP/M volume is offered;
+/// the system/boot disk can never be reached this way.
+pub const FUNC_RAW_DEVICE: u64 = 103;
+pub const RAW_DEVICE_SIZE: u32 = 128;
+
+/// One raw removable device from BDOS function 103.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawDevice {
+    pub device_id: u32,
+    /// Capacity in 512-byte sectors.
+    pub sectors: u64,
+    pub flags: u32,
+    pub block_size: u32,
+    pub label: [u8; 64],
+    pub label_len: usize,
+}
+
+impl RawDevice {
+    pub fn label_str(&self) -> &str {
+        core::str::from_utf8(&self.label[..self.label_len]).unwrap_or("USB storage")
+    }
+}
+
+fn raw_device_op(op: u8, index: u32, device_id: u32, count: u32, lba: u64, buffer: u64)
+    -> Option<(u32, RawDevice)>
+{
+    let mut block = [0u8; RAW_DEVICE_SIZE as usize];
+    block[0..4].copy_from_slice(&RAW_DEVICE_SIZE.to_le_bytes());
+    block[8] = op;
+    block[12..16].copy_from_slice(&index.to_le_bytes());
+    block[16..20].copy_from_slice(&device_id.to_le_bytes());
+    block[20..24].copy_from_slice(&count.to_le_bytes());
+    block[24..32].copy_from_slice(&lba.to_le_bytes());
+    block[32..40].copy_from_slice(&buffer.to_le_bytes());
+    if result_a(bdos(FUNC_RAW_DEVICE, block.as_mut_ptr() as u64, 0)) != 0 {
+        return None;
+    }
+    let u32_at = |o: usize| u32::from_le_bytes(block[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_le_bytes(block[o..o + 8].try_into().unwrap());
+    let mut label = [0u8; 64];
+    label.copy_from_slice(&block[56..120]);
+    let label_len = label.iter().position(|&b| b == 0).unwrap_or(64);
+    Some((u32_at(20), RawDevice {
+        device_id: u32_at(16),
+        sectors: u64_at(40),
+        flags: u32_at(48),
+        block_size: u32_at(52),
+        label,
+        label_len,
+    }))
+}
+
+/// List raw removable device `index` (0-based). Returns
+/// (total devices, device), or None if there is no such device.
+/// Listing rescans USB, so a stick plugged in after boot is found.
+pub fn raw_device_list(index: u32) -> Option<(u32, RawDevice)> {
+    raw_device_op(0, index, 0, 0, 0, 0)
+}
+
+/// Diagnostic line `index` from the kernel (USB enumeration
+/// failures): (total lines, line), or None if there are none.
+pub fn raw_diag_list(index: u32) -> Option<(u32, alloc::string::String)> {
+    let (total, device) = raw_device_op(4, index, 0, 0, 0, 0)?;
+    Some((total, device.label_str().into()))
+}
+
+/// Read 512-byte sectors from a listed raw device into `buf`
+/// (length must be a multiple of 512, at most 64 KiB per call).
+pub fn raw_device_read(device_id: u32, lba: u64, buf: &mut [u8]) -> bool {
+    if buf.is_empty() || buf.len() % 512 != 0 || buf.len() > 128 * 512 {
+        return false;
+    }
+    raw_device_op(1, 0, device_id, (buf.len() / 512) as u32, lba, buf.as_mut_ptr() as u64)
+        .is_some()
+}
+
+/// Write 512-byte sectors to a listed raw device from `buf`.
+pub fn raw_device_write(device_id: u32, lba: u64, buf: &[u8]) -> bool {
+    if buf.is_empty() || buf.len() % 512 != 0 || buf.len() > 128 * 512 {
+        return false;
+    }
+    raw_device_op(2, 0, device_id, (buf.len() / 512) as u32, lba, buf.as_ptr() as u64)
+        .is_some()
+}
+
+/// Flush a listed raw device's write cache.
+pub fn raw_device_flush(device_id: u32) -> bool {
+    raw_device_op(3, 0, device_id, 0, 0, 0).is_some()
 }
 
 /// Bump allocator over the program heap (top 512 KiB of the

@@ -7,9 +7,14 @@ use alloc::string::ToString;
 pub const SECTOR_SIZE: usize = 512;
 pub const BLOCK_SIZE: usize = 2048;
 pub const RECORD_SIZE: usize = 128;
-pub const DIR_ENTRIES: usize = 64;
+/// Directory entries on a newly formatted disk. Was 64 (classic
+/// floppy size); BASIC + BASICRT alone use 27 extents and a
+/// compiled BASIC program 13 more, so 64 ran out (2026-12-27).
+/// Mount reads the geometry from the superblock, so disks
+/// formatted with 64 entries still mount.
+pub const DIR_ENTRIES: usize = 256;
 pub const DISK_SIZE: u64 = 8 * 1024 * 1024;
-pub const DATA_START_SECTOR: u64 = 5;
+pub const DATA_START_SECTOR: u64 = 17; // 1 superblock + 16 directory sectors
 
 /// Total sectors on the disk (8 MiB / 512).
 pub const TOTAL_SECTORS: u64 = DISK_SIZE / SECTOR_SIZE as u64; // 16384
@@ -36,19 +41,36 @@ pub const TOTAL_BLOCKS: u64 = 4095;
 /// First usable data block number (block 0 is the unused sentinel).
 pub const FIRST_DATA_BLOCK: u16 = 1;
 /// Last fully-contained data block: sector 5 + 4093*4 = 16377, +3 = 16380 < 16384.
-pub const LAST_DATA_BLOCK: u16 = 4093;
+pub const LAST_DATA_BLOCK: u16 = 4090;
 /// Number of data blocks that can actually hold data.
 pub const fn usable_blocks() -> u64 {
-    (LAST_DATA_BLOCK - FIRST_DATA_BLOCK + 1) as u64 // 4093
+    (LAST_DATA_BLOCK - FIRST_DATA_BLOCK + 1) as u64 // 4090 on a new-format disk
 }
 
 const DIR_START_SECTOR: u64 = 1;
-const DIR_SECTORS: u64 = 4;
+const DIR_SECTORS: u64 = 16;
 const ENTRIES_PER_SECTOR: usize = SECTOR_SIZE / 32; // 16
 const BLOCKS_PER_EXTENT: usize = 8;
 const RECORDS_PER_BLOCK: usize = BLOCK_SIZE / RECORD_SIZE; // 16
 const RECORDS_PER_EXTENT: usize = BLOCKS_PER_EXTENT * RECORDS_PER_BLOCK; // 128
 const MAGIC: &[u8; 8] = b"CPM64FS\0";
+
+/// True if a sector is a valid CPM64 superblock (magic plus the
+/// geometry `mount` accepts). Magic alone is not enough: a stick
+/// reformatted FAT32 after service as a CP/M/install stick keeps
+/// stale magic in free space, and must stay an IMPORT candidate.
+pub fn is_cpm_superblock(sb: &[u8; 512]) -> bool {
+    if &sb[0..8] != MAGIC {
+        return false;
+    }
+    let dir_entries = u32::from_le_bytes(sb[16..20].try_into().unwrap()) as u64;
+    let data_start = u32::from_le_bytes(sb[20..24].try_into().unwrap()) as u64;
+    dir_entries != 0
+        && dir_entries % 16 == 0
+        && dir_entries <= 1024
+        && data_start == 1 + dir_entries / 16
+        && data_start + 4 < TOTAL_SECTORS
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskError {
@@ -350,17 +372,32 @@ pub struct CpmFs<'a, D: Disk + ?Sized> {
     /// Index 0 (unused sentinel) and LAST_DATA_BLOCK+1.. are always true.
     bitmap: Vec<bool>,
     mounted: bool,
+    /// Geometry from the superblock (defaults: new format).
+    dir_sectors: u64,
+    data_start: u64,
+    last_block: u16,
+    /// Write-back directory cache. Without it every 128-byte
+    /// BDOS record reread all 16 directory sectors and rewrote
+    /// every extent: COMPILE's 192 KiB output took ~67,000 USB
+    /// sector operations and looked locked on Brett's Dell
+    /// (2027-01-01). Flushed on close/reset/warm boot/drop.
+    dir_cache: Vec<[u8; SECTOR_SIZE]>,
+    dir_dirty: Vec<bool>,
+    /// Small write-back data-sector cache (8 sectors = 2 blocks):
+    /// four sequential records share a sector, and a freshly
+    /// allocated block's zeroed sectors are still cached when
+    /// its data is written.
+    data_cache: Vec<(u64, [u8; SECTOR_SIZE], bool)>,
 }
 
 impl<'a, D: Disk + ?Sized> CpmFs<'a, D> {
     pub fn new(disk: &'a mut D) -> Self {
         let mut bitmap = alloc::vec![false; TOTAL_BLOCKS as usize];
         bitmap[0] = true; // block 0 is the "unused" sentinel, never allocated
-        if (TOTAL_BLOCKS as usize) > (LAST_DATA_BLOCK as usize) + 1 {
-            // Block 4094 is not fully inside the disk; never allocate it.
-            bitmap[LAST_DATA_BLOCK as usize + 1] = true;
+        for b in (LAST_DATA_BLOCK as usize + 1)..(TOTAL_BLOCKS as usize) {
+            bitmap[b] = true; // not fully inside the disk
         }
-        Self { disk, bitmap, mounted: false }
+        Self { disk, bitmap, mounted: false, dir_sectors: DIR_SECTORS, data_start: DATA_START_SECTOR, last_block: LAST_DATA_BLOCK, dir_cache: Vec::new(), dir_dirty: Vec::new(), data_cache: Vec::new() }
     }
 
     fn check_mounted(&self) -> Result<(), FsError> {
@@ -371,21 +408,92 @@ impl<'a, D: Disk + ?Sized> CpmFs<'a, D> {
         }
     }
 
+    fn is_dir_sector(&self, lba: u64) -> bool {
+        lba >= DIR_START_SECTOR && lba < DIR_START_SECTOR + self.dir_sectors
+    }
+
+    fn ensure_dir_cache(&mut self) -> Result<(), FsError> {
+        if self.dir_cache.len() == self.dir_sectors as usize {
+            return Ok(());
+        }
+        self.flush()?;
+        self.dir_cache.clear();
+        self.dir_dirty.clear();
+        for s in 0..self.dir_sectors {
+            let mut buf = [0u8; SECTOR_SIZE];
+            self.disk.read_sector(DIR_START_SECTOR + s, &mut buf)?;
+            self.dir_cache.push(buf);
+            self.dir_dirty.push(false);
+        }
+        Ok(())
+    }
+
+    /// Write every dirty cached sector to disk. BDOS calls this
+    /// on close, drive reset and warm boot; dropping the
+    /// filesystem flushes too.
+    pub fn flush(&mut self) -> Result<(), FsError> {
+        for (i, dirty) in self.dir_dirty.iter_mut().enumerate() {
+            if *dirty {
+                let buf = self.dir_cache[i];
+                self.disk.write_sector(DIR_START_SECTOR + i as u64, &buf)?;
+                *dirty = false;
+            }
+        }
+        for (lba, buf, dirty) in self.data_cache.iter_mut() {
+            if *dirty {
+                let (lba, buf) = (*lba, *buf);
+                self.disk.write_sector(lba, &buf)?;
+                *dirty = false;
+            }
+        }
+        Ok(())
+    }
+
     fn read_sector(&mut self, lba: u64) -> Result<[u8; SECTOR_SIZE], FsError> {
+        if let Some((_, buf, _)) = self.data_cache.iter().find(|(l, _, _)| *l == lba) {
+            return Ok(*buf);
+        }
+        if self.is_dir_sector(lba) {
+            self.ensure_dir_cache()?;
+            return Ok(self.dir_cache[(lba - DIR_START_SECTOR) as usize]);
+        }
         let mut buf = [0u8; SECTOR_SIZE];
         self.disk.read_sector(lba, &mut buf)?;
+        self.cache_data_sector(lba, buf, false)?;
         Ok(buf)
     }
 
-    fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), FsError> {
-        self.disk.write_sector(lba, buf)?;
+    fn cache_data_sector(&mut self, lba: u64, buf: [u8; SECTOR_SIZE], dirty: bool) -> Result<(), FsError> {
+        if let Some(entry) = self.data_cache.iter_mut().find(|(l, _, _)| *l == lba) {
+            entry.1 = buf;
+            entry.2 = entry.2 || dirty;
+            return Ok(());
+        }
+        if self.data_cache.len() >= 8 {
+            let (old_lba, old_buf, old_dirty) = self.data_cache.remove(0);
+            if old_dirty {
+                self.disk.write_sector(old_lba, &old_buf)?;
+            }
+        }
+        self.data_cache.push((lba, buf, dirty));
         Ok(())
+    }
+
+    fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), FsError> {
+        if self.is_dir_sector(lba) {
+            self.ensure_dir_cache()?;
+            let i = (lba - DIR_START_SECTOR) as usize;
+            self.dir_cache[i] = *buf;
+            self.dir_dirty[i] = true;
+            return Ok(());
+        }
+        self.cache_data_sector(lba, *buf, true)
     }
 
     /// Read all live directory entries (skipping empty slots).
     fn read_directory(&mut self) -> Result<Vec<RawEntry>, FsError> {
         let mut out = Vec::new();
-        for s in 0..DIR_SECTORS {
+        for s in 0..self.dir_sectors {
             let sector = self.read_sector(DIR_START_SECTOR + s)?;
             for i in 0..ENTRIES_PER_SECTOR {
                 let off = i * 32;
@@ -421,7 +529,7 @@ impl<'a, D: Disk + ?Sized> CpmFs<'a, D> {
     }
 
     fn find_empty_slot(&mut self) -> Result<usize, FsError> {
-        for s in 0..DIR_SECTORS {
+        for s in 0..self.dir_sectors {
             let sector = self.read_sector(DIR_START_SECTOR + s)?;
             for i in 0..ENTRIES_PER_SECTOR {
                 let off = i * 32;
@@ -455,12 +563,12 @@ impl<'a, D: Disk + ?Sized> CpmFs<'a, D> {
     }
 
     fn alloc_block(&mut self) -> Result<u16, FsError> {
-        for b in FIRST_DATA_BLOCK..=LAST_DATA_BLOCK {
+        for b in FIRST_DATA_BLOCK..=self.last_block {
             if !self.bitmap[b as usize] {
                 self.bitmap[b as usize] = true;
                 // Zero the block so holes / reused blocks read back as zeros.
                 let zero = [0u8; SECTOR_SIZE];
-                let base = DATA_START_SECTOR + b as u64 * 4;
+                let base = self.data_start + b as u64 * 4;
                 for s in 0..4 {
                     self.write_sector(base + s, &zero)?;
                 }
@@ -481,8 +589,8 @@ impl<'a, D: Disk + ?Sized> CpmFs<'a, D> {
             *b = false;
         }
         self.bitmap[0] = true;
-        if (TOTAL_BLOCKS as usize) > (LAST_DATA_BLOCK as usize) + 1 {
-            self.bitmap[LAST_DATA_BLOCK as usize + 1] = true;
+        for b in (self.last_block as usize + 1)..(TOTAL_BLOCKS as usize) {
+            self.bitmap[b] = true;
         }
         for e in self.read_directory()? {
             for &b in e.blocks.iter() {
@@ -496,6 +604,12 @@ impl<'a, D: Disk + ?Sized> CpmFs<'a, D> {
 
     /// Writes the superblock + an empty (zeroed) directory.
     pub fn format(&mut self) -> Result<(), FsError> {
+        self.dir_cache.clear();
+        self.dir_dirty.clear();
+        self.data_cache.clear();
+        self.dir_sectors = DIR_SECTORS;
+        self.data_start = DATA_START_SECTOR;
+        self.last_block = LAST_DATA_BLOCK;
         let mut sb = [0u8; SECTOR_SIZE];
         sb[0..8].copy_from_slice(MAGIC);
         sb[8..12].copy_from_slice(&(TOTAL_SECTORS as u32).to_le_bytes());
@@ -505,26 +619,39 @@ impl<'a, D: Disk + ?Sized> CpmFs<'a, D> {
         sb[24..28].copy_from_slice(&(TOTAL_BLOCKS as u32).to_le_bytes());
         self.write_sector(0, &sb)?;
         let zero = [0u8; SECTOR_SIZE];
-        for s in 0..DIR_SECTORS {
+        for s in 0..self.dir_sectors {
             self.write_sector(DIR_START_SECTOR + s, &zero)?;
         }
         for b in self.bitmap.iter_mut() {
             *b = false;
         }
         self.bitmap[0] = true;
-        if (TOTAL_BLOCKS as usize) > (LAST_DATA_BLOCK as usize) + 1 {
-            self.bitmap[LAST_DATA_BLOCK as usize + 1] = true;
+        for b in (self.last_block as usize + 1)..(TOTAL_BLOCKS as usize) {
+            self.bitmap[b] = true;
         }
         self.mounted = true;
-        Ok(())
+        self.flush()
     }
 
     /// Checks the magic, rebuilds the allocation bitmap by scanning the directory.
     pub fn mount(&mut self) -> Result<(), FsError> {
+        self.flush()?;
+        self.dir_cache.clear();
+        self.dir_dirty.clear();
+        self.data_cache.clear();
         let sb = self.read_sector(0)?;
-        if &sb[0..8] != MAGIC {
+        if !is_cpm_superblock(&sb) {
             return Err(FsError::NotFormatted);
         }
+        // Geometry from the superblock: 64 entries / data at
+        // sector 5 on disks formatted before 2026-12-27, 256 /
+        // sector 17 since.
+        let dir_entries = u32::from_le_bytes(sb[16..20].try_into().unwrap()) as u64;
+        let data_start = u32::from_le_bytes(sb[20..24].try_into().unwrap()) as u64;
+        self.dir_sectors = dir_entries / 16;
+        self.data_start = data_start;
+        // Last block fully inside the disk.
+        self.last_block = ((TOTAL_SECTORS - 4 - data_start) / 4) as u16;
         self.rebuild_bitmap()?;
         self.mounted = true;
         Ok(())
@@ -662,7 +789,7 @@ impl<'a, D: Disk + ?Sized> CpmFs<'a, D> {
                     *b = 0;
                 }
             } else {
-                let lba = DATA_START_SECTOR + block as u64 * 4 + (offset_in_block / SECTOR_SIZE) as u64;
+                let lba = self.data_start + block as u64 * 4 + (offset_in_block / SECTOR_SIZE) as u64;
                 let sector = self.read_sector(lba)?;
                 buf[read..read + chunk].copy_from_slice(&sector[sector_off..sector_off + chunk]);
             }
@@ -714,7 +841,7 @@ impl<'a, D: Disk + ?Sized> CpmFs<'a, D> {
 
         // Allocate blocks for every record that will exist after this write
         // but does not have a block yet (covers holes from offset writes).
-        let mut dirty = false;
+        let mut entry_dirty = alloc::vec![false; extents.len()];
         for rec in old_records..needed_records {
             let extent_idx = (rec / RECORDS_PER_EXTENT as u64) as usize;
             let rec_in_ext = (rec % RECORDS_PER_EXTENT as u64) as usize;
@@ -722,7 +849,7 @@ impl<'a, D: Disk + ?Sized> CpmFs<'a, D> {
             if extents[extent_idx].blocks[block_idx] == 0 {
                 let b = self.alloc_block()?;
                 extents[extent_idx].blocks[block_idx] = b;
-                dirty = true;
+                entry_dirty[extent_idx] = true;
             }
         }
         // Also cover records below old_records whose block is somehow 0
@@ -734,7 +861,7 @@ impl<'a, D: Disk + ?Sized> CpmFs<'a, D> {
             if extents[extent_idx].blocks[block_idx] == 0 {
                 let b = self.alloc_block()?;
                 extents[extent_idx].blocks[block_idx] = b;
-                dirty = true;
+                entry_dirty[extent_idx] = true;
             }
         }
         // Update per-extent record counts.
@@ -747,11 +874,11 @@ impl<'a, D: Disk + ?Sized> CpmFs<'a, D> {
             };
             if entry.records != count {
                 entry.records = count;
-                dirty = true;
+                entry_dirty[i] = true;
             }
         }
-        if dirty {
-            for entry in &extents {
+        for (entry, dirty) in extents.iter().zip(entry_dirty.iter()) {
+            if *dirty {
                 self.write_entry(entry)?;
             }
         }
@@ -772,8 +899,12 @@ impl<'a, D: Disk + ?Sized> CpmFs<'a, D> {
             }
             let sector_off = offset_in_block % SECTOR_SIZE;
             let chunk = core::cmp::min(data.len() - written, SECTOR_SIZE - sector_off);
-            let lba = DATA_START_SECTOR + block as u64 * 4 + (offset_in_block / SECTOR_SIZE) as u64;
-            let mut sector = self.read_sector(lba)?;
+            let lba = self.data_start + block as u64 * 4 + (offset_in_block / SECTOR_SIZE) as u64;
+            let mut sector = if sector_off == 0 && chunk == SECTOR_SIZE {
+                [0u8; SECTOR_SIZE]
+            } else {
+                self.read_sector(lba)?
+            };
             sector[sector_off..sector_off + chunk]
                 .copy_from_slice(&data[written..written + chunk]);
             self.write_sector(lba, &sector)?;
@@ -792,8 +923,20 @@ impl<'a, D: Disk + ?Sized> CpmFs<'a, D> {
         Ok(Self::total_size_of(&extents))
     }
 
+    pub fn dir_entries(&self) -> usize {
+        (self.dir_sectors * ENTRIES_PER_SECTOR as u64) as usize
+    }
+    pub fn usable_blocks(&self) -> u64 {
+        (self.last_block - FIRST_DATA_BLOCK + 1) as u64
+    }
     pub fn free_blocks(&self) -> u64 {
         self.bitmap.iter().filter(|&&used| !used).count() as u64
+    }
+}
+
+impl<'a, D: Disk + ?Sized> Drop for CpmFs<'a, D> {
+    fn drop(&mut self) {
+        let _ = self.flush();
     }
 }
 
@@ -1112,10 +1255,67 @@ mod tests {
         let mut buf = [0u8; 12];
         assert_eq!(fs2.read("AT.OFF", 0, &mut buf).unwrap(), 12);
         assert_eq!(&buf, b"offset works");
+        drop(fs2);
+        drop(win2);
         // And the plain (offset-0) view of the backing disk is not a
         // filesystem — the magic lives at the offset, not at sector 0.
         let mut fs0 = CpmFs::new(&mut backing);
         assert_eq!(fs0.mount(), Err(FsError::NotFormatted));
+    }
+
+    #[test]
+    fn old_geometry_disk_still_mounts() {
+        // A disk formatted before 2026-12-27: 64 directory
+        // entries, data from sector 5. Mount must honour the
+        // superblock geometry so Brett's installed disk (and any
+        // stick) keeps working; only new formats get 256.
+        let mut disk = fresh_fs();
+        let mut sb = [0u8; 512];
+        sb[0..8].copy_from_slice(MAGIC);
+        sb[8..12].copy_from_slice(&16384u32.to_le_bytes());
+        sb[12..16].copy_from_slice(&2048u32.to_le_bytes());
+        sb[16..20].copy_from_slice(&64u32.to_le_bytes());
+        sb[20..24].copy_from_slice(&5u32.to_le_bytes());
+        sb[24..28].copy_from_slice(&4095u32.to_le_bytes());
+        disk.write_sector(0, &sb).unwrap();
+        // One entry: OLD.TXT, extent 0, 1 record, block 1.
+        let mut dir = [0u8; 512];
+        dir[1..9].copy_from_slice(b"OLD     ");
+        dir[9..12].copy_from_slice(b"TXT");
+        dir[15] = 1;
+        dir[16..18].copy_from_slice(&1u16.to_le_bytes());
+        disk.write_sector(1, &dir).unwrap();
+        // Block 1 at old data start: sector 5 + 4 = 9.
+        let mut data = [0u8; 512];
+        data[..5].copy_from_slice(b"HELLO");
+        disk.write_sector(9, &data).unwrap();
+
+        let mut fs = CpmFs::new(&mut disk);
+        fs.mount().unwrap();
+        assert_eq!(fs.dir_entries(), 64);
+        let mut buf = [0u8; 5];
+        assert_eq!(fs.read("OLD.TXT", 0, &mut buf).unwrap(), 5);
+        assert_eq!(&buf, b"HELLO");
+        // Writing a new file on the old geometry works too.
+        fs.write("NEW.TXT", 0, b"world").unwrap();
+        let mut buf2 = [0u8; 5];
+        assert_eq!(fs.read("NEW.TXT", 0, &mut buf2).unwrap(), 5);
+        assert_eq!(&buf2, b"world");
+    }
+
+    #[test]
+    fn many_extents_fit_new_directory() {
+        // Seeded disk uses ~53 extents; a compiled BASIC program
+        // needs 13 more. 256 entries must hold several such files.
+        let mut disk = fresh_fs();
+        let mut fs = CpmFs::new(&mut disk);
+        fs.format().unwrap();
+        assert_eq!(fs.dir_entries(), 256);
+        let big = alloc::vec![0xA5u8; 200 * 1024];
+        for name in ["ONE.BIN", "TWO.BIN", "THREE.BIN", "FOUR.BIN"] {
+            fs.write(name, 0, &big).unwrap();
+        }
+        assert_eq!(fs.file_size("FOUR.BIN").unwrap(), 200 * 1024);
     }
 
     #[test]
@@ -1132,8 +1332,8 @@ mod tests {
         assert_eq!(&sb[0..8], b"CPM64FS\0");
         assert_eq!(u32::from_le_bytes(sb[8..12].try_into().unwrap()), 16384);
         assert_eq!(u32::from_le_bytes(sb[12..16].try_into().unwrap()), 2048);
-        assert_eq!(u32::from_le_bytes(sb[16..20].try_into().unwrap()), 64);
-        assert_eq!(u32::from_le_bytes(sb[20..24].try_into().unwrap()), 5);
+        assert_eq!(u32::from_le_bytes(sb[16..20].try_into().unwrap()), 256);
+        assert_eq!(u32::from_le_bytes(sb[20..24].try_into().unwrap()), 17);
         assert_eq!(u32::from_le_bytes(sb[24..28].try_into().unwrap()), 4095);
         assert!(sb[28..].iter().all(|&b| b == 0));
 
@@ -1153,9 +1353,9 @@ mod tests {
         // Remaining directory entries are empty (zero-filled after format).
         assert!(dir[32..].iter().all(|&b| b == 0));
 
-        // Data: block 1 starts at sector 5 + 1*4 = 9, holds the 300 'A' bytes.
+        // Data: block 1 starts at sector 17 + 1*4 = 21, holds the 300 'A' bytes.
         let mut data_sec = [0u8; 512];
-        disk.read_sector(9, &mut data_sec).unwrap();
+        disk.read_sector(21, &mut data_sec).unwrap();
         assert!(data_sec[..300].iter().all(|&b| b == b'A'));
         assert!(data_sec[300..].iter().all(|&b| b == 0));
 
@@ -1203,5 +1403,39 @@ mod tests {
         let mut buf2 = [0u8; 13];
         assert_eq!(fs.read("F.TXT", 128, &mut buf2).unwrap(), 13);
         assert_eq!(&buf2, b"second record");
+    }
+
+    #[test]
+    fn record_writes_do_not_reread_directory() {
+        // Brett 2027-01-01: bare COMPILE looked locked writing
+        // 192 KiB as 1,536 BDOS records. Each record used to
+        // reread 16 directory sectors and rewrite every extent
+        // (~67k sector ops). With caches it must stay ~1k.
+        struct Counting { inner: RamDisk, reads: alloc::rc::Rc<core::cell::Cell<usize>>, writes: alloc::rc::Rc<core::cell::Cell<usize>> }
+        impl Disk for Counting {
+            fn read_sector(&mut self, lba: u64, buf: &mut [u8; 512]) -> Result<(), DiskError> {
+                self.reads.set(self.reads.get()+1); self.inner.read_sector(lba, buf)
+            }
+            fn write_sector(&mut self, lba: u64, buf: &[u8; 512]) -> Result<(), DiskError> {
+                self.writes.set(self.writes.get()+1); self.inner.write_sector(lba, buf)
+            }
+            fn num_sectors(&self) -> u64 { self.inner.num_sectors() }
+        }
+        let reads = alloc::rc::Rc::new(core::cell::Cell::new(0));
+        let writes = alloc::rc::Rc::new(core::cell::Cell::new(0));
+        let mut disk = Counting { inner: RamDisk::new(DISK_SIZE as usize), reads: reads.clone(), writes: writes.clone() };
+        {
+            let mut fs = CpmFs::new(&mut disk);
+            fs.format().unwrap();
+            reads.set(0); writes.set(0);
+            let rec = [0x5Au8; 128];
+            for i in 0..1536u64 {
+                fs.write("TEST1.BIN", i * 128, &rec).unwrap();
+            }
+            fs.flush().unwrap();
+            assert_eq!(fs.file_size("TEST1.BIN").unwrap(), 192 * 1024);
+        }
+        assert!(reads.get() < 100, "reads={}", reads.get());
+        assert!(writes.get() < 1200, "writes={}", writes.get());
     }
 }

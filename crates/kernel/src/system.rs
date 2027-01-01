@@ -238,6 +238,21 @@ impl<'a> System for KernelSystem<'a> {
         n
     }
 
+    fn poll_key(&mut self) -> Option<u8> {
+        // BDOS function 6 input: 0 = no key waiting. No real key
+        // produces byte 0 (Ctrl+letter is 1-26), so 0 is a safe
+        // "none" sentinel.
+        bdos_lock(|bdos| match bdos.direct_console_io(0xFF) {
+            0 => None,
+            key => Some(key),
+        })
+    }
+
+    fn wait_key(&mut self) -> u8 {
+        // Blocking single key, no echo (TYPE --More-- prompt).
+        bdos_lock(|bdos| bdos.console_input_no_echo())
+    }
+
     fn dir(&mut self, drive: Option<u8>, pattern: Option<&str>) -> Vec<String> {
         match pattern {
             Some(p) => self.search(drive, p),
@@ -428,6 +443,11 @@ impl<'a> System for KernelSystem<'a> {
                 .map_err(|e| alloc::format!("Format failed: {:?}", e))?;
             slot.reset();
             let _ = slot.login();
+            // Now it really is a CP/M filesystem: IMPORT/EXPORT
+            // must stop offering it as a FAT candidate.
+            if let Some(raw) = crate::install::letter_raw(drive) {
+                crate::install::register_letter(drive, Some(raw), true);
+            }
             // Refresh the label (an unformatted disk's label says
             // "FORMAT to use" until now).
             match slot.kind {
@@ -444,7 +464,7 @@ impl<'a> System for KernelSystem<'a> {
         let (mut lines, new_storage) = crate::usb::rescan();
         // Mount newly appeared storage into the first free letters.
         for device in &new_storage {
-            let boot = crate::disk::usb_boot_drive(device);
+            let (boot, mounted) = crate::disk::usb_boot_drive_mounted(device);
             let letter = bdos_lock(|bdos| {
                 (0..26u8).find(|&l| !bdos.drive_present(l))
             });
@@ -452,7 +472,7 @@ impl<'a> System for KernelSystem<'a> {
                 Some(letter) => {
                     let disk: &'static mut (dyn Disk + Send) = Box::leak(boot.disk);
                     let fs = CpmFs::new(disk);
-                    crate::install::register_letter(letter, boot.raw);
+                    crate::install::register_letter(letter, boot.raw, mounted);
                     let label: &'static str =
                         Box::leak(boot.label.into_boxed_str());
                     let kind = boot.source.kind();

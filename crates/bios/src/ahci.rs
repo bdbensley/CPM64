@@ -150,7 +150,7 @@ impl AhciController {
             mmio.write32(HBA_BOHC, mmio.read32(HBA_BOHC) | BOHC_OOS);
             let start = rdtsc();
             while mmio.read32(HBA_BOHC) & BOHC_BOS != 0 {
-                if elapsed_ms(start, 2000) {
+                if elapsed_ms(start, 500) {
                     log.push(String::from("AHCI: BIOS handoff timed out, continuing"));
                     break;
                 }
@@ -216,7 +216,7 @@ impl AhciController {
         self.mmio.port_write(port, PORT_CMD, cmd & !CMD_ST);
         let start = rdtsc();
         while self.mmio.port_read(port, PORT_CMD) & CMD_CR != 0 {
-            if elapsed_ms(start, 500) {
+            if elapsed_ms(start, 100) {
                 break;
             }
             core::hint::spin_loop();
@@ -225,7 +225,7 @@ impl AhciController {
         self.mmio.port_write(port, PORT_CMD, cmd & !CMD_FRE);
         let start = rdtsc();
         while self.mmio.port_read(port, PORT_CMD) & CMD_FR != 0 {
-            if elapsed_ms(start, 500) {
+            if elapsed_ms(start, 100) {
                 break;
             }
             core::hint::spin_loop();
@@ -249,7 +249,7 @@ impl AhciController {
             self.mmio.port_write(port, PORT_SCTL, sctl & !0xF);
             let start = rdtsc();
             while self.mmio.port_read(port, PORT_SSTS) & 0xF != 3 {
-                if elapsed_ms(start, 1000) {
+                if elapsed_ms(start, 250) {
                     break;
                 }
                 core::hint::spin_loop();
@@ -261,7 +261,7 @@ impl AhciController {
         // Wait for the device to clear BSY/DRQ, then start.
         let start = rdtsc();
         while self.mmio.port_read(port, PORT_TFD) & (TFD_BSY | TFD_DRQ) != 0 {
-            if elapsed_ms(start, 5000) {
+            if elapsed_ms(start, 2000) {
                 break;
             }
             core::hint::spin_loop();

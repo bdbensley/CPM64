@@ -13,6 +13,10 @@ members = [
     "crates/dump",
     "crates/ed",
     "crates/device",
+    "crates/cpm64-basic",
+    "crates/basic",
+    "crates/basicrt",
+    "crates/xfer",
     "crates/hello",
     "crates/meminfo",
     "crates/runner",
@@ -25,3 +29,33 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+# BASIC is the largest transient; optimise it (and its runtime) so
+# BASICRT fits the compiled-program stub layout and both fit the disk.
+[profile.dev.package.cpm64-basic]
+opt-level = "s"
+[profile.dev.package.basic]
+opt-level = "s"
+[profile.dev.package.basicrt]
+opt-level = "s"
+
+[profile.dev.package.cpm64-sys]
+opt-level = "s"
+[profile.dev.package.cpm64-util]
+opt-level = "s"
+[profile.dev.package.pip]
+opt-level = "s"
+[profile.dev.package.stat]
+opt-level = "s"
+[profile.dev.package.dump]
+opt-level = "s"
+[profile.dev.package.ed]
+opt-level = "s"
+[profile.dev.package.device]
+opt-level = "s"
+[profile.dev.package.hello]
+opt-level = "s"
+[profile.dev.package.meminfo]
+opt-level = "s"
+[profile.dev.package.xfer]
+opt-level = "s"

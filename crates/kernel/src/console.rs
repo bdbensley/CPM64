@@ -28,9 +28,10 @@ impl DualConsole {
     /// PS/2 init outcome for the boot log (internal keyboard).
     pub fn ps2_diag(&self) -> alloc::string::String {
         alloc::format!(
-            "PS/2 keyboard: config {:02x}, scanning {}; serial COM1 {}",
+            "PS/2 keyboard: config {:02x}, scanning {} ({} ms); serial COM1 {}",
             self.keyboard.config,
             if self.keyboard.scan_ack { "ACK" } else { "no ACK" },
+            self.keyboard.init_ms,
             if self.serial.present { "present" } else { "absent (ignored)" }
         )
     }
@@ -41,6 +42,50 @@ impl DualConsole {
             self.serial.write_byte(b);
         }
         self.fb.write_str(s);
+    }
+
+    /// One key byte if any input source has one, else None.
+    /// Never blocks: PS/2 scancodes that translate to no event
+    /// (modifier presses/releases, extended keys) are drained and
+    /// skipped, so a bare Ctrl or Shift press cannot stall a poll
+    /// (BDOS function 6 / TYPE break check) waiting for a byte
+    /// that is not coming. Keyboards first: serial is a
+    /// test/debug path, and an absent UART must never starve real
+    /// keyboards (v0.3.5 Dell: floating COM1 status blocked here
+    /// forever). Control characters pass through as bytes:
+    /// Ctrl-C arrives as 0x03 (PS/2 and USB both translate
+    /// Ctrl+letter), Escape as 0x1B.
+    fn poll_key_byte(&mut self) -> Option<u8> {
+        if let Some(b) = crate::usb::poll_keyboard() {
+            return Some(b);
+        }
+        // Bounded drain: each iteration consumes one scancode.
+        for _ in 0..64 {
+            if !self.keyboard.data_ready() {
+                break;
+            }
+            let scancode = self.keyboard.read_scancode();
+            if let Some(event) = self.kb_state.translate(scancode) {
+                match event {
+                    KeyEvent::Char(c) => {
+                        // Only ASCII chars fit in a byte; control
+                        // chars (Ctrl-C = 0x03) are < 0x80 and pass.
+                        if (c as u32) < 0x80 {
+                            return Some(c as u8);
+                        }
+                    }
+                    KeyEvent::Enter => return Some(b'\r'),
+                    KeyEvent::Backspace => return Some(0x08),
+                    KeyEvent::Tab => return Some(b'\t'),
+                    KeyEvent::Escape => return Some(0x1B),
+                    KeyEvent::Ignore => {}
+                }
+            }
+        }
+        if self.serial.data_ready() {
+            return Some(self.serial.read_byte());
+        }
+        None
     }
 }
 
@@ -59,35 +104,18 @@ impl Console for DualConsole {
                 self.fb.tick_cursor();
                 blink_start = rdtsc();
             }
-            // Keyboards first: serial is a test/debug path, and an
-            // absent UART must never starve real keyboards (v0.3.5
-            // Dell: floating COM1 status blocked here forever).
-            if let Some(b) = crate::usb::poll_keyboard() {
+            if let Some(b) = self.poll_key_byte() {
                 return b;
-            }
-            if self.keyboard.data_ready() {
-                let scancode = self.keyboard.read_scancode();
-                if let Some(event) = self.kb_state.translate(scancode) {
-                    match event {
-                        KeyEvent::Char(c) => {
-                            // Only ASCII chars fit in a byte.
-                            if (c as u32) < 0x80 {
-                                return c as u8;
-                            }
-                        }
-                        KeyEvent::Enter => return b'\r',
-                        KeyEvent::Backspace => return 0x08,
-                        KeyEvent::Tab => return b'\t',
-                        KeyEvent::Escape => return 0x1B,
-                        KeyEvent::Ignore => {}
-                    }
-                }
-            }
-            if self.serial.data_ready() {
-                return self.serial.read_byte();
             }
             core::hint::spin_loop();
         }
+    }
+
+    /// Non-blocking read for BDOS function 6 / TYPE polling:
+    /// drains modifier-only PS/2 events instead of blocking on
+    /// them (see `poll_key_byte`).
+    fn poll_char(&mut self) -> Option<u8> {
+        self.poll_key_byte()
     }
 
     /// Write one byte to both the framebuffer and the serial port.

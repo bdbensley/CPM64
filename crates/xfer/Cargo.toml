@@ -1,0 +1,21 @@
+[package]
+name = "xfer"
+version = "0.5.0"
+edition = "2021"
+description = "CPM64 transient commands: IMPORT and EXPORT (FAT USB stick file transfer)"
+
+[lib]
+name = "xfer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "import"
+path = "src/bin/import.rs"
+
+[[bin]]
+name = "export"
+path = "src/bin/export.rs"
+
+[dependencies]
+cpm64-sys = { path = "../cpm64-sys" }
+cpm64-util = { path = "../cpm64-util" }

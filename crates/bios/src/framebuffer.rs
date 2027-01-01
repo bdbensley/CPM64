@@ -192,9 +192,17 @@ impl TextGrid {
                 }
             }
             '\t' => {
-                // Advance to the next multiple-of-4 column with spaces.
+                // Advance to the next multiple-of-4 column with
+                // spaces, clamped to the line width: when the width
+                // is not a multiple of 4, a tab near the right edge
+                // has its stop past the last column, and writing
+                // spaces wraps the cursor to column 0 of the next
+                // line -- a `while cursor_x < target` loop would
+                // then never end (the TYPE hang). Count the spaces
+                // instead; filling to the edge wraps once, bounded.
                 let target = (self.cursor_x / 4 + 1) * 4;
-                while self.cursor_x < target {
+                let spaces = target.min(self.width) - self.cursor_x;
+                for _ in 0..spaces {
                     self.put_char(' ');
                 }
             }
@@ -1000,6 +1008,33 @@ mod tests {
         assert_eq!(g.get(3, 0).ch, 'd');
         assert_eq!(g.get(0, 1).ch, 'e');
         assert_eq!((g.cursor_x(), g.cursor_y()), (1, 1));
+    }
+
+    #[test]
+    fn grid_tab_near_right_edge_of_non_multiple_width_terminates() {
+        // Width 10 is not a multiple of 4: a tab at column 9 aims
+        // for column 12, past the edge. It must fill to the edge
+        // and wrap once -- not loop forever (TYPE hang, 2026-12-31).
+        let mut g = TextGrid::new(10, 3);
+        g.write_str("123456789"); // cursor at column 9
+        g.put_char('\t');
+        assert_eq!((g.cursor_x(), g.cursor_y()), (0, 1));
+        g.put_char('x');
+        assert_eq!(g.get(0, 1).ch, 'x');
+        // Tab at column 8 (stop at 12) likewise wraps exactly once.
+        let mut g = TextGrid::new(10, 3);
+        g.write_str("12345678\t");
+        assert_eq!((g.cursor_x(), g.cursor_y()), (0, 1));
+        // Ordinary tab stops still land on multiples of 4.
+        let mut g = TextGrid::new(10, 3);
+        g.write_str("ab\tc");
+        assert_eq!(g.get(4, 0).ch, 'c');
+        assert_eq!((g.cursor_x(), g.cursor_y()), (5, 0));
+        // Tab wrapping off the last row scrolls, still bounded.
+        let mut g = TextGrid::new(10, 2);
+        g.write_str("top\n123456789\t");
+        assert_eq!((g.cursor_x(), g.cursor_y()), (0, 1));
+        assert_eq!(g.get(0, 0).ch, '1'); // "123456789" scrolled up
     }
 
     #[test]

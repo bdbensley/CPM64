@@ -28,3 +28,14 @@ pub fn delay_ms(ms: u64) {
 pub fn elapsed_ms(start: u64, ms: u64) -> bool {
     rdtsc().wrapping_sub(start) > ms.saturating_mul(3_000_000)
 }
+
+/// Approximate milliseconds between two TSC reads (same assumed
+/// 3 GHz as above; for boot diagnostics, not hard deadlines).
+pub fn ms_between(start: u64, end: u64) -> u64 {
+    end.wrapping_sub(start) / 3_000_000
+}
+
+/// Approximate milliseconds since `start`.
+pub fn ms_since(start: u64) -> u64 {
+    ms_between(start, rdtsc())
+}

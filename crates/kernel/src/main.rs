@@ -29,11 +29,13 @@ mod storage;
 mod usb;
 mod memory;
 mod program;
+mod rawdev;
 mod system;
 
 use alloc::boxed::Box;
 use bdos::{Bdos, BdosAction, Console, MemoryInfo};
 use core::sync::atomic::{AtomicU64, Ordering};
+use bios::timing::{ms_since, rdtsc};
 use bios::{FramebufferConsole, PixelFormat as BiosPixelFormat, Serial};
 use bootloader_api::info::{MemoryRegionKind, PixelFormat as BootPixelFormat};
 use bootloader_api::config::{BootloaderConfig, Mapping};
@@ -213,15 +215,26 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     };
 
     // ---- One PCI scan for all controllers we drive ----
+    // Progress + timing lines: the PS/2 line used to be followed
+    // by a long silent stretch (PCI + USB + storage), which read
+    // as a hang on real hardware. Each phase now announces
+    // itself first and reports its approximate time after.
+    console.write_str("Boot: scanning PCI controllers...\r\n");
+    let t0 = rdtsc();
     let controllers = bios::pci::scan_controllers();
+    let pci_ms = ms_since(t0);
 
     // ---- USB: xHCI keyboard + mass storage (laptop path) ----
+    console.write_str("Boot: scanning USB (xHCI)...");
+    let t0 = rdtsc();
     let (usb_log, usb_storage) = usb::init(
         &mut mapper,
         &mut frame_allocator,
         phys_mem_offset,
         controllers.xhci,
+        &mut console,
     );
+    console.write_str(" done\r\n");
     for line in &usb_log {
         console.write_str(line);
         console.write_str("\r\n");
@@ -229,8 +242,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     if usb::has_keyboard() {
         console.write_str("USB keyboard ready\r\n");
     }
+    let usb_ms = ms_since(t0);
 
     // ---- Internal storage: AHCI + NVMe ----
+    console.write_str("Boot: scanning internal storage (AHCI/NVMe)...\r\n");
+    let t0 = rdtsc();
     let (storage_log, internal_disks) = storage::init(
         &mut mapper,
         &mut frame_allocator,
@@ -242,6 +258,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         console.write_str(line);
         console.write_str("\r\n");
     }
+    console.write_str(&alloc::format!(
+        "Boot timing: PCI {} ms, USB {} ms, storage {} ms (approx)\r\n",
+        pci_ms,
+        usb_ms,
+        ms_since(t0)
+    ));
 
     // ---- Drives: fill the BDOS drive table (A:-Z:) ----
     let boot_drives = disk::select_drives(&usb_storage, &internal_disks);
@@ -267,7 +289,14 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         let fs = CpmFs::new(disk);
         // Labels are built at runtime (USB slot numbers); leak them
         // for the drive table's &'static str.
-        install::register_letter(letter, bd.raw);
+        let cpm_mounted = !matches!(
+            bd.source,
+            disk::DiskSource::UsbUnformatted { .. }
+                | disk::DiskSource::InternalUnformatted { .. }
+                | disk::DiskSource::RamEmbedded
+                | disk::DiskSource::RamBlank
+        );
+        install::register_letter(letter, bd.raw, cpm_mounted);
         let label: &'static str = Box::leak(bd.label.into_boxed_str());
         drives[letter as usize] =
             Some(bdos::Drive::new(fs, bd.source.kind(), label));
@@ -279,6 +308,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let console_static: &'static mut (dyn Console + Send) = Box::leak(console_box);
     let bdos = Bdos::with_drives(drives, console_static, 0);
     *BDOS.lock() = Some(bdos);
+    bdos_lock(|bdos| {
+        bdos.set_raw_device_access(Box::new(rawdev::KernelRawDevices));
+    });
     publish_memory_stats(&frame_allocator);
     bdos_lock(|bdos| bdos.set_memory_info(current_memory_info()));
     bdos_lock(|bdos| {
@@ -310,7 +342,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     // ---- Banner (via the BDOS) ----
     let banner = alloc::format!(
-        "\r\nCPM64 v{} -- native 64-bit CP/M\r\nIn tribute to Gary Kildall (1942-1994), creator of CP/M.\r\n(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, USB to rescan USB, INSTALL to install on an internal disk, BYE to shut down. Transients: PIP STAT DUMP ED DEVICE HELLO MEMINFO.\r\n",
+        "\r\nCPM64 v{} -- native 64-bit CP/M\r\nIn tribute to Gary Kildall (1942-1994), creator of CP/M.\r\n(C) 2026 Bensley Computers. Type DIR to list files, DRIVES to list drives, USB to rescan USB, INSTALL to install on an internal disk, BYE to shut down. Transients: PIP STAT DUMP ED DEVICE BASIC IMPORT EXPORT HELLO MEMINFO.\r\n",
         bdos::OS_VERSION
     );
     bdos_lock(|bdos| {

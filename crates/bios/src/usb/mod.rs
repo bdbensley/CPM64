@@ -15,4 +15,7 @@ pub use crate::pci;
 pub mod xhci;
 
 pub use crate::dma::DmaPool;
-pub use xhci::{probe_caps, StorageDevice, UsbController, UsbDeviceInfo, UsbDeviceKind, UsbError, XhciCaps};
+pub use xhci::{
+    probe_caps, ProgressFn, StorageDevice, UsbController, UsbDeviceInfo, UsbDeviceKind, UsbError,
+    XhciCaps,
+};

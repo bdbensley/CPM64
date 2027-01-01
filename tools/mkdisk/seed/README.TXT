@@ -1,4 +1,4 @@
-CPM64 disk image (v0.4.3)
+CPM64 disk image (v0.5.0)
 ==================================
 
 This disk was built by mkdisk for the bare-metal 64-bit CP/M
@@ -35,6 +35,19 @@ Files on this disk:
                DEVICE CONSOLE CURSOR=BLOCK (UNDERLINE/OFF)
                DEVICE CONSOLE RESET
   DEVICE.CFG - created by DEVICE on A:; plain text, edit with ED
+  BASIC      - BASIC-E style interpreter and compiler:
+               BASIC, BASIC HELLO.BAS, BASIC COMPILE HELLO.BAS
+               In the tradition of BASIC-E by Gordon Eubanks,
+               its original author. No PEEK, no POKE;
+               BDOS(fn,arg) reaches the OS.
+  IMPORT     - copy files from a FAT USB stick: IMPORT, IMPORT *.BAS
+  EXPORT     - copy files to a FAT USB stick: EXPORT DEMO.BAS
+               Stick must be FAT12/16/32 (not exFAT), formatted by
+               Linux/Windows/Mac. The CPM64 system disk is never
+               offered and cannot be written by these commands.
+  BASICRT    - runtime stub COMPILE uses; not run by itself
+  HELLO.BAS  - sample BASIC program
+  DEMO.BAS   - BASIC demo: arrays, DATA, files, colour
 
 Shutdown: type BYE or SHUTDOWN. Drives are synced, then the
 machine powers itself off (ACPI) or says it is safe to switch
@@ -48,5 +61,5 @@ are visible from every user area, and new files are created
 as user 0. Planned for later.
 
 Format: 512-byte sectors, 2048-byte blocks, 128-byte records,
-8 MiB disk, 64 directory entries. See crates/cpmfs for the
+8 MiB disk, 256 directory entries. See crates/cpmfs for the
 filesystem implementation.

@@ -2,7 +2,9 @@
 //!
 //! The BDOS implements CP/M 2.2 functions 0-37, plus CPM64
 //! extension functions 100 (memory information), 101 (drive
-//! information, for STAT) and 102 (console colours/font/cursor, for DEVICE).
+//! information, for STAT), 102 (console colours/font/cursor, for
+//! DEVICE) and 103 (raw removable-device sectors, for
+//! IMPORT/EXPORT).
 //! It works against a
 //! [`cpmfs::CpmFs`] filesystem (backed by any [`cpmfs::Disk`]) and a
 //! [`Console`] trait (implemented by the kernel's dual console).
@@ -54,6 +56,19 @@ pub trait Console {
     }
     /// True if a byte is available without blocking.
     fn char_ready(&mut self) -> bool;
+    /// Non-blocking read: one byte if a key is waiting, else None.
+    /// Must not block on input that produces no byte (a bare
+    /// modifier press/release on a PS/2 keyboard is data-ready at
+    /// the hardware level but is not a character). The default
+    /// trusts `char_ready`; consoles whose readiness can over-report
+    /// override this to drain and translate for real.
+    fn poll_char(&mut self) -> Option<u8> {
+        if self.char_ready() {
+            Some(self.read_char())
+        } else {
+            None
+        }
+    }
     /// Printer (list device) output.
     fn list_out(&mut self, ch: u8);
     /// Set console foreground/background colours (0xRRGGBB).
@@ -150,6 +165,69 @@ pub const CONSOLE_OP_RESET: u8 = 2;
 pub const CONSOLE_OP_CLEAR: u8 = 3;
 pub const CONSOLE_OP_SET_FONT: u8 = 4;
 pub const CONSOLE_OP_SET_CURSOR: u8 = 5;
+
+/// BDOS function 103 (CPM64 extension): raw sector access to
+/// removable USB storage that is NOT a mounted CP/M volume, for
+/// IMPORT/EXPORT (FAT sticks from Linux/Windows/Mac). The kernel
+/// supplies the device list and enforces the exclusion: the
+/// system/boot volume and every mounted CP/M filesystem are
+/// never offered, and internal disks are never offered at all.
+///
+/// Parameter block (little-endian, versioned like function 100):
+/// 0 u32 size, 4 u32 version, 8 u8 op (0=list, 1=read, 2=write,
+/// 3=flush), 9 u8 reserved, 10 u16 reserved, 12 u32 index
+/// (list: which device; read/write/flush: ignored),
+/// 16 u32 device_id (out on list; in on read/write/flush, must
+/// match a listed device), 20 u32 count (list: out, number of
+/// devices; read/write: sectors, max 128), 24 u64 lba,
+/// 32 u64 buffer address (inside the program region or stack),
+/// 40 u64 sectors (out on list: device capacity in 512-byte
+/// sectors), 48 u32 flags (out: bit0 removable, bit1 writable),
+/// 52 u32 block_size (out on list: logical block bytes, 512 or
+/// 4096), 56 char label[64] (out on list/diag, NUL-padded).
+/// Op 4 (diag): index in, count=total lines out, label=line:
+/// USB enumeration failures and the like, so IMPORT can say
+/// "a stick failed enumeration" instead of "no FAT partition".
+/// Size 128. Returns A=0/HL=version on success; A=0xFF bad
+/// capacity, 0xFE no such device, 0xFD bad op, 0xFC I/O error,
+/// 0xFB out of range / bad buffer, 0xFA no raw-device support.
+pub const FUNC_RAW_DEVICE: u8 = 103;
+pub const RAW_DEVICE_VERSION: u32 = 1;
+pub const RAW_DEVICE_SIZE: u32 = 128;
+pub const RAW_OP_LIST: u8 = 0;
+pub const RAW_OP_READ: u8 = 1;
+pub const RAW_OP_WRITE: u8 = 2;
+pub const RAW_OP_FLUSH: u8 = 3;
+pub const RAW_OP_DIAG: u8 = 4;
+pub const RAW_FLAG_REMOVABLE: u32 = 1 << 0;
+pub const RAW_FLAG_WRITABLE: u32 = 1 << 1;
+/// Largest sector count one function-103 call moves (64 KiB).
+pub const RAW_MAX_SECTORS: u32 = 128;
+
+/// One raw removable device offered by function 103.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawDeviceInfo {
+    pub device_id: u32,
+    pub sectors: u64,
+    pub flags: u32,
+    pub block_size: u32,
+    pub label: String,
+}
+
+/// Kernel-supplied raw removable-device access for function 103.
+/// Implementations must never offer the system/boot volume or a
+/// mounted CP/M filesystem. Errors are BDOS A-register codes
+/// (0xFE no device, 0xFC I/O, 0xFB out of range).
+pub trait RawDeviceAccess {
+    fn list(&mut self, index: u32) -> Option<(u32, RawDeviceInfo)>;
+    fn read(&mut self, device_id: u32, lba: u64, buf: &mut [u8]) -> Result<(), u8>;
+    fn write(&mut self, device_id: u32, lba: u64, buf: &[u8]) -> Result<(), u8>;
+    fn flush(&mut self, device_id: u32) -> Result<(), u8>;
+    /// Diagnostic line `index` (enumeration failures etc.).
+    fn diag(&mut self, _index: u32) -> Option<(u32, String)> {
+        None
+    }
+}
 
 /// Memory information returned by BDOS function 100
 /// ([`FUNC_GET_MEMORY_INFO`], a CPM64 extension).
@@ -364,6 +442,7 @@ impl<'a, D: Disk + ?Sized> Drive<'a, D> {
     /// Log the drive out (BDOS reset-drive semantics): the next
     /// access re-mounts it, and any read-only status is cleared.
     pub fn reset(&mut self) {
+        let _ = self.fs.flush();
         self.logged_in = false;
         self.read_only = false;
     }
@@ -556,6 +635,9 @@ pub struct Bdos<'a, D: Disk + ?Sized, C: Console + ?Sized> {
     /// Memory figures served by function 100. Starts as the bare
     /// program layout; the kernel supplies the machine figures.
     memory_info: MemoryInfo,
+    /// Raw removable-device access for function 103, supplied by
+    /// the kernel (None in host tests without one).
+    raw_access: Option<alloc::boxed::Box<dyn RawDeviceAccess + Send>>,
 }
 
 /// Base of a program's address space (the "zero page", like CP/M's
@@ -613,6 +695,7 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
             search_pos: 0,
             search_batch_start: 0,
             memory_info: MemoryInfo::program_layout(),
+            raw_access: None,
         };
         bdos.current_disk = bdos.default_drive();
         let current = bdos.current_disk;
@@ -764,6 +847,13 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         ch
     }
 
+    /// Blocking read of one key WITHOUT echo (the CCP's TYPE
+    /// --More-- prompt and break key). Control bytes (Ctrl-C,
+    /// Escape) pass through as themselves.
+    pub fn console_input_no_echo(&mut self) -> u8 {
+        self.console.read_char()
+    }
+
     pub fn console_output(&mut self, ch: u8) {
         self.console.write_char(ch);
     }
@@ -839,13 +929,11 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
 
     /// Function 6: direct console I/O. ch == 0xFF means input (returns
     /// 0 if no char ready); otherwise outputs the char and returns 0.
+    /// Input goes through `poll_char`, so it never blocks waiting
+    /// for a byte when only a modifier key event is pending.
     pub fn direct_console_io(&mut self, ch: u8) -> u8 {
         if ch == 0xFF {
-            if self.console.char_ready() {
-                self.console.read_char()
-            } else {
-                0
-            }
+            self.console.poll_char().unwrap_or(0)
         } else {
             self.console.write_char(ch);
             0
@@ -1010,14 +1098,16 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         0xFF
     }
 
-    /// Function 16: close file. The filesystem is kept consistent
-    /// on every write, so close only validates the FCB's drive.
+    /// Function 16: close file. Flushes the filesystem's
+    /// write-back directory/data caches to disk.
     pub fn close_file(&mut self, fcb_addr: u64) -> u8 {
         let fcb = self.read_fcb(fcb_addr);
-        if self.drive_for_fcb(&fcb).is_none() {
-            return 0xFF;
+        match self.drive_for_fcb(&fcb) {
+            Some((_, slot)) => {
+                if slot.fs.flush().is_ok() { 0 } else { 0xFF }
+            }
+            None => 0xFF,
         }
-        0
     }
 
     /// Build the 32-byte CP/M directory record for a DirEntry.
@@ -1423,7 +1513,7 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         let _ = self.login_drive(drive);
         let slot = self.drives[drive as usize].as_mut().unwrap();
         let block_size = cpmfs::BLOCK_SIZE as u64;
-        let capacity_bytes = cpmfs::usable_blocks() * block_size;
+        let capacity_bytes = slot.fs.usable_blocks() * block_size;
         let free_bytes = slot.fs.free_blocks() * block_size;
         let dir_used = slot.fs.list_dir().map(|e| e.len() as u32).unwrap_or(0);
         let mut b = [0u8; DRIVE_INFO_SIZE as usize];
@@ -1437,7 +1527,7 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         b[16..24].copy_from_slice(&capacity_bytes.to_le_bytes());
         b[24..32].copy_from_slice(&free_bytes.to_le_bytes());
         b[32..40].copy_from_slice(&(capacity_bytes - free_bytes).to_le_bytes());
-        b[40..44].copy_from_slice(&(cpmfs::DIR_ENTRIES as u32).to_le_bytes());
+        b[40..44].copy_from_slice(&(slot.fs.dir_entries() as u32).to_le_bytes());
         b[44..48].copy_from_slice(&dir_used.to_le_bytes());
         b[48..52].copy_from_slice(&(self.user as u32).to_le_bytes());
         self.write_block(addr, &b);
@@ -1500,13 +1590,142 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
         }
     }
 
+
+    /// Supply raw removable-device access for function 103
+    /// (kernel only; see [`RawDeviceAccess`]).
+    pub fn set_raw_device_access(
+        &mut self,
+        access: alloc::boxed::Box<dyn RawDeviceAccess + Send>,
+    ) {
+        self.raw_access = Some(access);
+    }
+
+    /// Function 103: raw removable-device sectors (see
+    /// FUNC_RAW_DEVICE for the parameter-block layout).
+    pub fn raw_device(&mut self, addr: u64) -> (u8, u32) {
+        if addr == 0 {
+            return (0xFF, RAW_DEVICE_SIZE);
+        }
+        let capacity = self.read_block_u32(addr, 0);
+        if capacity < RAW_DEVICE_SIZE {
+            if capacity >= 4 {
+                self.write_block(addr, &RAW_DEVICE_SIZE.to_le_bytes());
+            }
+            return (0xFF, RAW_DEVICE_SIZE);
+        }
+        let op = unsafe { *self.ptr(addr + 8) };
+        let index = self.read_block_u32(addr, 12);
+        let device_id = self.read_block_u32(addr, 16);
+        let count = self.read_block_u32(addr, 20);
+        let mut lba_b = [0u8; 8];
+        let mut buf_b = [0u8; 8];
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.ptr(addr + 24), lba_b.as_mut_ptr(), 8);
+            core::ptr::copy_nonoverlapping(self.ptr(addr + 32), buf_b.as_mut_ptr(), 8);
+        }
+        let lba = u64::from_le_bytes(lba_b);
+        let buffer = u64::from_le_bytes(buf_b);
+        let buffer_ptr = self.mem_base.wrapping_add(buffer) as *mut u8;
+        let Some(access) = self.raw_access.as_mut() else {
+            return (0xFA, RAW_DEVICE_VERSION);
+        };
+        match op {
+            RAW_OP_LIST => match access.list(index) {
+                Some((total, info)) => {
+                    let mut b = [0u8; RAW_DEVICE_SIZE as usize];
+                    b[0..4].copy_from_slice(&RAW_DEVICE_SIZE.to_le_bytes());
+                    b[4..8].copy_from_slice(&RAW_DEVICE_VERSION.to_le_bytes());
+                    b[8] = op;
+                    b[12..16].copy_from_slice(&index.to_le_bytes());
+                    b[16..20].copy_from_slice(&info.device_id.to_le_bytes());
+                    b[20..24].copy_from_slice(&total.to_le_bytes());
+                    b[40..48].copy_from_slice(&info.sectors.to_le_bytes());
+                    b[48..52].copy_from_slice(&info.flags.to_le_bytes());
+                    b[52..56].copy_from_slice(&info.block_size.to_le_bytes());
+                    let label = info.label.as_bytes();
+                    let n = label.len().min(63);
+                    b[56..56 + n].copy_from_slice(&label[..n]);
+                    self.write_block(addr, &b);
+                    (0, RAW_DEVICE_VERSION)
+                }
+                None => (0xFE, RAW_DEVICE_VERSION),
+            },
+            RAW_OP_READ | RAW_OP_WRITE => {
+                if count == 0 || count > RAW_MAX_SECTORS {
+                    return (0xFB, RAW_DEVICE_VERSION);
+                }
+                let bytes = (count as u64) * 512;
+                // Buffer must lie inside the program region (kernel:
+                // absolute addresses; host tests: offsets). This
+                // keeps a program from raw-reading over kernel
+                // memory through function 103.
+                let in_range = if self.mem_base == 0 {
+                    // Program region (image + heap) or program stack.
+                    let in_region = buffer >= PROGRAM_BASE
+                        && buffer.checked_add(bytes).map(|end| {
+                            end <= PROGRAM_BASE + PROGRAM_REGION_SIZE
+                        }) == Some(true);
+                    let in_stack = buffer >= PROGRAM_STACK_BASE
+                        && buffer.checked_add(bytes).map(|end| {
+                            end <= PROGRAM_STACK_BASE + PROGRAM_STACK_SIZE
+                        }) == Some(true);
+                    in_region || in_stack
+                } else {
+                    buffer.checked_add(bytes).map(|end| end <= PROGRAM_REGION_SIZE)
+                        == Some(true)
+                };
+                if !in_range {
+                    return (0xFB, RAW_DEVICE_VERSION);
+                }
+                let slice = unsafe {
+                    core::slice::from_raw_parts_mut(buffer_ptr, bytes as usize)
+                };
+                let result = if op == RAW_OP_READ {
+                    access.read(device_id, lba, slice)
+                } else {
+                    access.write(device_id, lba, slice)
+                };
+                match result {
+                    Ok(()) => (0, RAW_DEVICE_VERSION),
+                    Err(code) => (code, RAW_DEVICE_VERSION),
+                }
+            }
+            RAW_OP_DIAG => match access.diag(index) {
+                Some((total, line)) => {
+                    let mut b = [0u8; RAW_DEVICE_SIZE as usize];
+                    b[0..4].copy_from_slice(&RAW_DEVICE_SIZE.to_le_bytes());
+                    b[4..8].copy_from_slice(&RAW_DEVICE_VERSION.to_le_bytes());
+                    b[8] = op;
+                    b[12..16].copy_from_slice(&index.to_le_bytes());
+                    b[20..24].copy_from_slice(&total.to_le_bytes());
+                    let bytes = line.as_bytes();
+                    let n = bytes.len().min(63);
+                    b[56..56 + n].copy_from_slice(&bytes[..n]);
+                    self.write_block(addr, &b);
+                    (0, RAW_DEVICE_VERSION)
+                }
+                None => (0xFE, RAW_DEVICE_VERSION),
+            },
+            RAW_OP_FLUSH => match access.flush(device_id) {
+                Ok(()) => (0, RAW_DEVICE_VERSION),
+                Err(code) => (code, RAW_DEVICE_VERSION),
+            },
+            _ => (0xFD, RAW_DEVICE_VERSION),
+        }
+    }
+
     // ----- dispatch -----
 
     /// Dispatch a BDOS call. `func` is the CP/M function number (C
     /// register in 8080 terms), `arg` is DE (the main argument).
     pub fn dispatch(&mut self, func: u8, arg: u64) -> BdosResult {
         match func {
-            0 => BdosResult::warm_boot(),
+            0 => {
+                for slot in self.drives.iter_mut().flatten() {
+                    let _ = slot.fs.flush();
+                }
+                BdosResult::warm_boot()
+            }
             1 => BdosResult::ok(self.console_input()),
             2 => {
                 self.console_output(arg as u8);
@@ -1578,6 +1797,10 @@ impl<'a, D: Disk + ?Sized, C: Console + ?Sized> Bdos<'a, D, C> {
             }
             FUNC_CONSOLE_COLORS => {
                 let (a, hl) = self.console_colors(arg);
+                BdosResult::ok_hl(a, hl)
+            }
+            FUNC_RAW_DEVICE => {
+                let (a, hl) = self.raw_device(arg);
                 BdosResult::ok_hl(a, hl)
             }
             _ => BdosResult::ok(0), // functions 38/40 unimplemented
@@ -1816,6 +2039,22 @@ mod tests {
         assert_eq!(bdos.dispatch(6, 0xFF).a, b'Z');
         bdos.dispatch(6, b'Q' as u64);
         assert_eq!(bdos.console.output, b"Q");
+    }
+
+    #[test]
+    fn direct_console_io_passes_ctrl_c_and_no_echo_read() {
+        let (mut disk, mut console, mem) = make_bdos();
+        let fs = setup(&mut disk);
+        let base = mem.as_ptr() as u64;
+        let mut bdos = Bdos::new(fs, &mut console, base);
+        // Ctrl-C polls through as 0x03 (TYPE break key), no echo.
+        bdos.console.input.push_back(0x03);
+        assert_eq!(bdos.direct_console_io(0xFF), 0x03);
+        assert!(bdos.console.output.is_empty());
+        // Blocking no-echo read likewise returns the byte only.
+        bdos.console.input.push_back(0x1B);
+        assert_eq!(bdos.console_input_no_echo(), 0x1B);
+        assert!(bdos.console.output.is_empty());
     }
 
     #[test]
@@ -2241,5 +2480,92 @@ mod tests {
         assert_eq!(bdos.dispatch(FUNC_CONSOLE_COLORS, 0x2000).a, 0xFE);
         mem[0x2018..0x201C].copy_from_slice(&9u32.to_le_bytes());
         assert_eq!(bdos.dispatch(FUNC_CONSOLE_COLORS, 0x2000).a, 0xFE);
+    }
+
+    #[test]
+    fn raw_device_fn103() {
+        struct FakeRaw {
+            data: alloc::vec::Vec<u8>,
+        }
+        impl RawDeviceAccess for FakeRaw {
+            fn list(&mut self, index: u32) -> Option<(u32, RawDeviceInfo)> {
+                if index == 0 {
+                    Some((1, RawDeviceInfo {
+                        device_id: 0x0700,
+                        sectors: 2048,
+                        flags: RAW_FLAG_REMOVABLE | RAW_FLAG_WRITABLE,
+                        block_size: 512,
+                        label: "USB storage slot 7 LUN 0 (1 MiB)".into(),
+                    }))
+                } else {
+                    None
+                }
+            }
+            fn read(&mut self, id: u32, lba: u64, buf: &mut [u8]) -> Result<(), u8> {
+                if id != 0x0700 { return Err(0xFE); }
+                let off = lba as usize * 512;
+                if off + buf.len() > self.data.len() { return Err(0xFB); }
+                buf.copy_from_slice(&self.data[off..off + buf.len()]);
+                Ok(())
+            }
+            fn write(&mut self, id: u32, lba: u64, buf: &[u8]) -> Result<(), u8> {
+                if id != 0x0700 { return Err(0xFE); }
+                let off = lba as usize * 512;
+                if off + buf.len() > self.data.len() { return Err(0xFB); }
+                self.data[off..off + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&mut self, id: u32) -> Result<(), u8> {
+                if id == 0x0700 { Ok(()) } else { Err(0xFE) }
+            }
+        }
+        let (mut disk, mut console, mut mem) = make_bdos();
+        let fs = setup(&mut disk);
+        let base = mem.as_ptr() as u64;
+        let mut bdos = Bdos::new(fs, &mut console, base);
+        let block = |mem: &mut [u8; 65536], op: u8| {
+            for b in &mut mem[0x2000..0x2080] { *b = 0; }
+            mem[0x2000..0x2004].copy_from_slice(&RAW_DEVICE_SIZE.to_le_bytes());
+            mem[0x2008] = op;
+        };
+        // No handler yet: 0xFA.
+        block(&mut mem, RAW_OP_LIST);
+        assert_eq!(bdos.dispatch(FUNC_RAW_DEVICE, 0x2000).a, 0xFA);
+        let mut fake = FakeRaw { data: alloc::vec![0u8; 2048 * 512] };
+        fake.data[512..517].copy_from_slice(b"HELLO");
+        bdos.set_raw_device_access(alloc::boxed::Box::new(fake));
+        // List.
+        block(&mut mem, RAW_OP_LIST);
+        let r = bdos.dispatch(FUNC_RAW_DEVICE, 0x2000);
+        assert_eq!(r.a, 0);
+        assert_eq!(u32::from_le_bytes(mem[0x2010..0x2014].try_into().unwrap()), 0x0700);
+        assert_eq!(u32::from_le_bytes(mem[0x2014..0x2018].try_into().unwrap()), 1);
+        assert_eq!(&mem[0x2038..0x2038 + 11], b"USB storage");
+        block(&mut mem, RAW_OP_LIST);
+        mem[0x200C..0x2010].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(bdos.dispatch(FUNC_RAW_DEVICE, 0x2000).a, 0xFE);
+        // Read sector 1 into 0x3000.
+        block(&mut mem, RAW_OP_READ);
+        mem[0x2010..0x2014].copy_from_slice(&0x0700u32.to_le_bytes());
+        mem[0x2014..0x2018].copy_from_slice(&1u32.to_le_bytes());
+        mem[0x2018..0x2020].copy_from_slice(&1u64.to_le_bytes());
+        mem[0x2020..0x2028].copy_from_slice(&0x3000u64.to_le_bytes());
+        assert_eq!(bdos.dispatch(FUNC_RAW_DEVICE, 0x2000).a, 0);
+        assert_eq!(&mem[0x3000..0x3005], b"HELLO");
+        // Buffer outside the program region is refused.
+        mem[0x2020..0x2028].copy_from_slice(&0x200000u64.to_le_bytes());
+        assert_eq!(bdos.dispatch(FUNC_RAW_DEVICE, 0x2000).a, 0xFB);
+        // Write + flush + bad op.
+        block(&mut mem, RAW_OP_WRITE);
+        mem[0x2010..0x2014].copy_from_slice(&0x0700u32.to_le_bytes());
+        mem[0x2014..0x2018].copy_from_slice(&1u32.to_le_bytes());
+        mem[0x2018..0x2020].copy_from_slice(&2u64.to_le_bytes());
+        mem[0x2020..0x2028].copy_from_slice(&0x3000u64.to_le_bytes());
+        assert_eq!(bdos.dispatch(FUNC_RAW_DEVICE, 0x2000).a, 0);
+        block(&mut mem, RAW_OP_FLUSH);
+        mem[0x2010..0x2014].copy_from_slice(&0x0700u32.to_le_bytes());
+        assert_eq!(bdos.dispatch(FUNC_RAW_DEVICE, 0x2000).a, 0);
+        block(&mut mem, 9);
+        assert_eq!(bdos.dispatch(FUNC_RAW_DEVICE, 0x2000).a, 0xFD);
     }
 }

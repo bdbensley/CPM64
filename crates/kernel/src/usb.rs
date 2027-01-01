@@ -15,6 +15,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use bios::pci::PciAddress;
 use bios::rawdisk::RawDiskError;
+use bios::timing::{ms_since, rdtsc};
 use bios::usb::{probe_caps, DmaPool, StorageDevice, UsbController};
 use cpmfs::{Disk, DiskError};
 use spin::Mutex;
@@ -34,11 +35,81 @@ pub static USB: Mutex<Option<UsbController>> = Mutex::new(None);
 /// Storage LUNs known to the drive table, for rescan diffing.
 static KNOWN_STORAGE: Mutex<Vec<StorageDevice>> = Mutex::new(Vec::new());
 
+/// Boot progress sink: main lends us its console for the duration
+/// of `init` (single-threaded, cleared before return) so the xHCI
+/// driver can turn a classic `- \\ | /` spinner with the current
+/// stage on the "Boot: scanning USB (xHCI)" line instead of
+/// sitting silent for seconds on real hardware.
+static mut PROGRESS_CONSOLE: Option<*mut crate::console::DualConsole> = None;
+static mut PROGRESS_SUFFIX_LEN: usize = 0;
+static mut PROGRESS_FRAME: usize = 0;
+
+fn progress_render(label: Option<&str>) {
+    unsafe {
+        let Some(ptr) = PROGRESS_CONSOLE else { return };
+        let console = &mut *ptr;
+        if let Some(label) = label {
+            // Erase previous " [stage] X" suffix, write the new one.
+            for _ in 0..PROGRESS_SUFFIX_LEN {
+                console.write_str("\u{8}");
+            }
+            for _ in 0..PROGRESS_SUFFIX_LEN {
+                console.write_str(" ");
+            }
+            for _ in 0..PROGRESS_SUFFIX_LEN {
+                console.write_str("\u{8}");
+            }
+            let suffix = alloc::format!(" [{}] -", label);
+            PROGRESS_SUFFIX_LEN = suffix.chars().count();
+            PROGRESS_FRAME = 0;
+            console.write_str(&suffix);
+        } else if PROGRESS_SUFFIX_LEN > 0 {
+            PROGRESS_FRAME = (PROGRESS_FRAME + 1) % 4;
+            let frame = ["-", "\\", "|", "/"][PROGRESS_FRAME];
+            console.write_str("\u{8}");
+            console.write_str(frame);
+        }
+    }
+}
+
+fn progress_clear(console: &mut crate::console::DualConsole) {
+    unsafe {
+        for _ in 0..PROGRESS_SUFFIX_LEN {
+            console.write_str("\u{8}");
+        }
+        for _ in 0..PROGRESS_SUFFIX_LEN {
+            console.write_str(" ");
+        }
+        for _ in 0..PROGRESS_SUFFIX_LEN {
+            console.write_str("\u{8}");
+        }
+        PROGRESS_SUFFIX_LEN = 0;
+        PROGRESS_CONSOLE = None;
+    }
+}
+
 /// Initialise USB: find xHCI, map BAR0, create the controller,
 /// enumerate ports (recursing into hubs), probe storage LUNs.
 /// Returns (log lines, storage devices). Never fails hard: a
 /// machine with no xHCI simply gets no USB, as before.
 pub fn init(
+    mapper: &mut OffsetPageTable<'static>,
+    frame_allocator: &mut BootFrameAllocator,
+    phys_mem_offset: u64,
+    xhci: Option<PciAddress>,
+    console: &mut crate::console::DualConsole,
+) -> (Vec<String>, Vec<StorageDevice>) {
+    unsafe {
+        PROGRESS_CONSOLE = Some(console as *mut _);
+        PROGRESS_SUFFIX_LEN = 0;
+        PROGRESS_FRAME = 0;
+    }
+    let result = init_inner(mapper, frame_allocator, phys_mem_offset, xhci);
+    progress_clear(console);
+    result
+}
+
+fn init_inner(
     mapper: &mut OffsetPageTable<'static>,
     frame_allocator: &mut BootFrameAllocator,
     phys_mem_offset: u64,
@@ -115,7 +186,12 @@ pub fn init(
         pool_pages * 4096,
     );
 
-    let mut controller = match UsbController::new(pci, MMIO_VIRT_BASE as usize, pool) {
+    let mut controller = match UsbController::new_with_progress(
+        pci,
+        MMIO_VIRT_BASE as usize,
+        pool,
+        Some(progress_render),
+    ) {
         Ok(c) => c,
         Err(e) => {
             log.push(alloc::format!("USB: xHCI init failed ({:?})", e));
@@ -131,8 +207,23 @@ pub fn init(
         controller.pool_used() / 1024,
         controller.pool_size() / 1024
     ));
+    log.push(alloc::format!(
+        "USB: xHCI timing handoff {} ms, reset/run {} ms, port power {} ms",
+        controller.init_handoff_ms, controller.init_reset_ms, controller.init_power_ms
+    ));
+    let t_enum = rdtsc();
     log.extend(controller.enumerate_all());
+    let enum_ms = ms_since(t_enum);
+    let t_storage = rdtsc();
     let storage = controller.storage_devices();
+    log.push(alloc::format!(
+        "USB: timing enumerate {} ms, storage probe {} ms",
+        enum_ms,
+        ms_since(t_storage)
+    ));
+    // Spinner is a boot-line affair; later rescans/IMPORT report
+    // through their own log lines and spinner.
+    controller.set_progress(None);
     for dev in &storage {
         log.push(alloc::format!(
             "USB: storage slot {} LUN {} ({} blocks x {} bytes)",
@@ -267,6 +358,14 @@ impl Disk for UsbDiskAdapter {
     fn num_sectors(&self) -> u64 {
         self.sectors
     }
+}
+
+/// Latest USB enumeration failures (IMPORT /DIAG).
+pub fn enum_failures() -> Vec<String> {
+    USB.lock()
+        .as_ref()
+        .map(|c| c.enum_failures())
+        .unwrap_or_default()
 }
 
 /// Storage LUNs currently known (installer source/target list).

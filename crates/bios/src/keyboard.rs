@@ -9,9 +9,13 @@
 //! the data port (`0x60`) via the `x86_64` crate's [`Port`].
 //!
 //! Layout is US QWERTY. Letters honour Shift XOR Caps Lock; the digit
-//! row and punctuation honour Shift. Extended (`0xE0`) codes are
-//! ignored (arrow keys, etc. produce no event in this BIOS).
+//! row and punctuation honour Shift. Ctrl+letter produces the control
+//! character 1-26 (Ctrl-C = 0x03) as `KeyEvent::Char`, so console
+//! readers that pass ASCII through deliver it as a byte. Extended
+//! (`0xE0`) codes are ignored (arrow keys, etc. produce no event in
+//! this BIOS), except right Ctrl (`0xE0 0x1D`), which is tracked.
 
+use crate::timing::{elapsed_ms, ms_since, rdtsc};
 use x86_64::instructions::port::Port;
 
 /// Status port for the PS/2 controller.
@@ -40,6 +44,8 @@ pub enum KeyEvent {
 pub struct KeyboardState {
     /// Either Shift key is currently held.
     pub shift: bool,
+    /// Either Ctrl key is currently held.
+    pub ctrl: bool,
     /// Caps Lock is toggled on.
     pub caps_lock: bool,
     /// An `0xE0` extended prefix was seen; the next byte is extended.
@@ -48,16 +54,22 @@ pub struct KeyboardState {
     // other is still held does not clear `shift`.
     left_shift: bool,
     right_shift: bool,
+    // Same for Ctrl: left is plain 0x1D, right is extended 0xE0 0x1D.
+    left_ctrl: bool,
+    right_ctrl: bool,
 }
 
 impl KeyboardState {
     pub fn new() -> Self {
         KeyboardState {
             shift: false,
+            ctrl: false,
             caps_lock: false,
             extended: false,
             left_shift: false,
             right_shift: false,
+            left_ctrl: false,
+            right_ctrl: false,
         }
     }
 
@@ -65,12 +77,14 @@ impl KeyboardState {
     /// produces one.
     ///
     /// Handles: key releases (scancode with bit 7 set), left/right
-    /// Shift press/release (`0x2A`/`0x36`, `0xAA`/`0xB6`), Caps Lock
+    /// Shift press/release (`0x2A`/`0x36`, `0xAA`/`0xB6`), left/right
+    /// Ctrl press/release (`0x1D`/`0x9D`, extended `0xE0 0x1D` /
+    /// `0xE0 0x9D`; Ctrl+letter yields `Char(1..=26)`), Caps Lock
     /// toggle (`0x3A`), the `0xE0` extended prefix (the following code
-    /// is treated as extended and ignored), Backspace (`0x0E`), Enter
-    /// (`0x1C`), Tab (`0x0F`), Escape (`0x01`), Space (`0x39`),
-    /// digits, letters (with Shift/Caps Lock), and US punctuation.
-    /// Unknown codes produce `None`.
+    /// is treated as extended and ignored, right Ctrl aside),
+    /// Backspace (`0x0E`), Enter (`0x1C`), Tab (`0x0F`), Escape
+    /// (`0x01`), Space (`0x39`), digits, letters (with Shift/Caps
+    /// Lock), and US punctuation. Unknown codes produce `None`.
     pub fn translate(&mut self, scancode: u8) -> Option<KeyEvent> {
         // Extended prefix: the next byte belongs to an extended key.
         if scancode == 0xE0 {
@@ -79,6 +93,19 @@ impl KeyboardState {
         }
         if self.extended {
             self.extended = false;
+            // Right Ctrl is the one extended key tracked; every
+            // other extended code (arrows, keypad, ...) is ignored.
+            match scancode {
+                0x1D => {
+                    self.right_ctrl = true;
+                    self.ctrl = true;
+                }
+                0x9D => {
+                    self.right_ctrl = false;
+                    self.ctrl = self.left_ctrl || self.right_ctrl;
+                }
+                _ => {}
+            }
             return None;
         }
 
@@ -94,12 +121,33 @@ impl KeyboardState {
                     self.right_shift = false;
                     self.shift = self.left_shift || self.right_shift;
                 }
+                0x1D => {
+                    self.left_ctrl = false;
+                    self.ctrl = self.left_ctrl || self.right_ctrl;
+                }
                 _ => {}
             }
             return None;
         }
 
+        // Ctrl+letter -> control character 1-26 (Ctrl-C = 0x03),
+        // whatever Shift/Caps Lock say. Modifier and special-key
+        // codes map to no lowercase letter, so they fall through.
+        if self.ctrl {
+            if let Some(base) = map_char(scancode, false, false) {
+                if base.is_ascii_lowercase() {
+                    let control = (base as u8 - b'a' + 1) as char;
+                    return Some(KeyEvent::Char(control));
+                }
+            }
+        }
+
         match scancode {
+            0x1D => {
+                self.left_ctrl = true;
+                self.ctrl = true;
+                None
+            }
             0x2A => {
                 self.left_shift = true;
                 self.shift = true;
@@ -198,6 +246,8 @@ pub struct Ps2Keyboard {
     pub config: u8,
     /// True if the keyboard ACKed enable-scanning (0xF4).
     pub scan_ack: bool,
+    /// Approximate init time for the boot log.
+    pub init_ms: u64,
 }
 
 impl Ps2Keyboard {
@@ -210,7 +260,8 @@ impl Ps2Keyboard {
     /// though the controller exists. All waits are bounded: a
     /// machine with no PS/2 hardware must not hang here.
     pub fn new() -> Self {
-        let mut kb = Ps2Keyboard { config: 0xFF, scan_ack: false };
+        let started = rdtsc();
+        let mut kb = Ps2Keyboard { config: 0xFF, scan_ack: false, init_ms: 0 };
         // Flush any stale output bytes.
         for _ in 0..16 {
             if !kb.data_ready() { break; }
@@ -222,7 +273,7 @@ impl Ps2Keyboard {
         // bit6 translation on, bit4 port-1 clock disable off,
         // bit0 port-1 IRQ off (we poll; no IDT).
         kb.write_command(0x20);
-        if let Some(cfg) = kb.read_data_timeout() {
+        if let Some(cfg) = kb.read_data_timeout(25) {
             let fixed = (cfg | 0x40) & !0x10 & !0x01;
             kb.write_command(0x60);
             kb.write_data(fixed);
@@ -232,10 +283,10 @@ impl Ps2Keyboard {
         // (a BAT-complete 0xAA may arrive first).
         for _ in 0..2 {
             kb.write_data(0xF4);
-            match kb.read_data_timeout() {
+            match kb.read_data_timeout(100) {
                 Some(0xFA) => { kb.scan_ack = true; break; }
                 Some(0xAA) => {
-                    if kb.read_data_timeout() == Some(0xFA) {
+                    if kb.read_data_timeout(100) == Some(0xFA) {
                         kb.scan_ack = true;
                         break;
                     }
@@ -249,17 +300,25 @@ impl Ps2Keyboard {
             if !kb.data_ready() { break; }
             let _ = kb.read_scancode();
         }
+        kb.init_ms = ms_since(started);
         kb
     }
 
     fn wait_input_empty(&self) -> bool {
+        // Time-bounded, not iteration-bounded: port I/O speed
+        // varies wildly on real chipsets, and 100k reads could
+        // turn a missing/slow controller into a visible boot stall.
+        let start = rdtsc();
         let mut status: Port<u8> = Port::new(PS2_STATUS_PORT);
-        for _ in 0..100_000 {
+        loop {
             if unsafe { status.read() } & 0x02 == 0 {
                 return true;
             }
+            if elapsed_ms(start, 5) {
+                return false;
+            }
+            core::hint::spin_loop();
         }
-        false
     }
 
     fn write_command(&self, cmd: u8) {
@@ -276,13 +335,17 @@ impl Ps2Keyboard {
         }
     }
 
-    fn read_data_timeout(&self) -> Option<u8> {
-        for _ in 0..200_000 {
+    fn read_data_timeout(&self, timeout_ms: u64) -> Option<u8> {
+        let start = rdtsc();
+        loop {
             if self.data_ready() {
                 return Some(self.read_scancode());
             }
+            if elapsed_ms(start, timeout_ms) {
+                return None;
+            }
+            core::hint::spin_loop();
         }
-        None
     }
 
     /// True if a scancode is waiting (status port `0x64`, bit 0).
@@ -439,5 +502,64 @@ mod tests {
         feed(&mut k, &[0x2A]);
         assert_eq!(feed(&mut k, &[0xE0, 0xAA]), vec![]);
         assert!(k.shift);
+    }
+
+    #[test]
+    fn left_ctrl_letter_is_control_char() {
+        let mut k = KeyboardState::new();
+        // Ctrl down, C (0x2E) -> 0x03, Ctrl up, C is plain again.
+        assert_eq!(feed(&mut k, &[0x1D]), vec![]);
+        assert!(k.ctrl);
+        assert_eq!(feed(&mut k, &[0x2E]), vec![KeyEvent::Char('\u{3}')]);
+        assert_eq!(feed(&mut k, &[0x9D]), vec![]);
+        assert!(!k.ctrl);
+        assert_eq!(feed(&mut k, &[0x2E]), vec![KeyEvent::Char('c')]);
+        // Ends of the range: Ctrl-A = 1, Ctrl-Z = 26.
+        assert_eq!(
+            feed(&mut k, &[0x1D, 0x1E, 0x2C, 0x9D]),
+            vec![KeyEvent::Char('\u{1}'), KeyEvent::Char('\u{1a}')]
+        );
+    }
+
+    #[test]
+    fn right_ctrl_is_extended_and_tracked() {
+        let mut k = KeyboardState::new();
+        // Right Ctrl press is 0xE0 0x1D, release 0xE0 0x9D.
+        assert_eq!(feed(&mut k, &[0xE0, 0x1D]), vec![]);
+        assert!(k.ctrl);
+        assert_eq!(feed(&mut k, &[0x1E]), vec![KeyEvent::Char('\u{1}')]);
+        assert_eq!(feed(&mut k, &[0xE0, 0x9D]), vec![]);
+        assert!(!k.ctrl);
+        assert_eq!(feed(&mut k, &[0x1E]), vec![KeyEvent::Char('a')]);
+    }
+
+    #[test]
+    fn holding_both_ctrls_releasing_one_keeps_ctrl() {
+        let mut k = KeyboardState::new();
+        feed(&mut k, &[0x1D, 0xE0, 0x1D]);
+        assert!(k.ctrl);
+        feed(&mut k, &[0x9D]); // left released, right still held
+        assert!(k.ctrl);
+        assert_eq!(feed(&mut k, &[0x2E]), vec![KeyEvent::Char('\u{3}')]);
+        feed(&mut k, &[0xE0, 0x9D]);
+        assert!(!k.ctrl);
+        assert_eq!(feed(&mut k, &[0x2E]), vec![KeyEvent::Char('c')]);
+    }
+
+    #[test]
+    fn ctrl_ignores_shift_and_caps_and_non_letters() {
+        let mut k = KeyboardState::new();
+        // Shift+Ctrl+C is still 0x03, not 'C' or a shifted symbol.
+        assert_eq!(
+            feed(&mut k, &[0x2A, 0x1D, 0x2E, 0x9D, 0xAA]),
+            vec![KeyEvent::Char('\u{3}')]
+        );
+        // Caps Lock likewise; Ctrl+digit/space stay plain keys.
+        feed(&mut k, &[0x3A, 0x1D]);
+        assert_eq!(feed(&mut k, &[0x2E]), vec![KeyEvent::Char('\u{3}')]);
+        assert_eq!(
+            feed(&mut k, &[0x02, 0x39, 0x9D]),
+            vec![KeyEvent::Char('1'), KeyEvent::Char(' ')]
+        );
     }
 }

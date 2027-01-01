@@ -34,7 +34,7 @@
 
 use crate::dma::DmaPool;
 use crate::pci::PciAddress;
-use crate::timing::{delay_ms, rdtsc};
+use crate::timing::{delay_ms, ms_since, rdtsc};
 use crate::usb_pure::{
     build_cbw, parse_config_descriptor, parse_csw, parse_device_descriptor, scsi_inquiry,
     scsi_read10, scsi_read_capacity10, scsi_request_sense, scsi_sync_cache10, scsi_test_unit_ready,
@@ -49,6 +49,12 @@ use core::ptr::{read_volatile, write_volatile};
 // ------------------------------------------------------------------
 // Errors, timing, DMA pool
 // ------------------------------------------------------------------
+
+/// Boot/rescan progress sink. The kernel renders a classic
+/// `- \\ | /` spinner plus the current stage; `None` label means
+/// just advance the spinner. Called from polling waits, throttled
+/// by the driver to roughly every 100 ms.
+pub type ProgressFn = fn(Option<&str>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsbError {
@@ -358,10 +364,23 @@ pub struct UsbController {
     handoff: &'static str,
     /// Enumeration stage in progress, for failure diagnostics.
     last_stage: &'static str,
+    /// Latest enumeration failure per root port, for IMPORT /DIAG:
+    /// a stick that never enumerates must not be reported as
+    /// "no FAT partition".
+    enum_failures: Vec<(u8, alloc::string::String)>,
+    /// Enumeration attempt (0-based) for the device in progress;
+    /// later attempts use longer recovery/timeouts.
+    enum_attempt: u8,
     diag_printed: bool,
     /// Reentrancy guard: keyboard stall recovery issues commands,
     /// whose wait_event would otherwise re-enter keyboard service.
     kbd_recovering: bool,
+    progress: Option<ProgressFn>,
+    progress_last: u64,
+    /// Init phase timings (approx ms) for the boot log.
+    pub init_handoff_ms: u64,
+    pub init_reset_ms: u64,
+    pub init_power_ms: u64,
 }
 
 const SCRATCH_SIZE: usize = 8192;
@@ -420,6 +439,15 @@ impl UsbController {
     /// handoff. Does not enumerate ports yet — call
     /// [`Self::enumerate_all`].
     pub fn new(pci: PciAddress, mmio_virt: usize, pool: DmaPool) -> Result<Self, UsbError> {
+        Self::new_with_progress(pci, mmio_virt, pool, None)
+    }
+
+    pub fn new_with_progress(
+        pci: PciAddress,
+        mmio_virt: usize,
+        pool: DmaPool,
+        progress: Option<ProgressFn>,
+    ) -> Result<Self, UsbError> {
         let mmio = Mmio { base: mmio_virt };
         let cap_length = (mmio.read32(CAP_CAPLENGTH) & 0xFF) as usize;
         let hcs1 = mmio.read32(CAP_HCSPARAMS1);
@@ -439,7 +467,10 @@ impl UsbController {
 
         // BIOS -> OS handoff (USB legacy support extended capability),
         // so firmware SMI keyboard emulation stops fighting us.
-        let handoff = Self::legacy_handoff(&mmio, hcc1);
+        if let Some(f) = progress { f(Some("BIOS handoff")); }
+        let t_handoff = rdtsc();
+        let handoff = Self::legacy_handoff(&mmio, hcc1, progress);
+        let init_handoff_ms = ms_since(t_handoff);
 
         // Wait for controller-not-ready to clear, halt, reset.
         let mut ctrl = UsbController {
@@ -471,26 +502,35 @@ impl UsbController {
             port_proto: alloc::vec![0u8; max_ports as usize],
             handoff: "not run",
             last_stage: "init",
+            enum_failures: Vec::new(),
+            enum_attempt: 0,
             diag_printed: false,
             kbd_recovering: false,
+            progress,
+            progress_last: rdtsc(),
+            init_handoff_ms,
+            init_reset_ms: 0,
+            init_power_ms: 0,
         };
         ctrl.pool = pool;
         ctrl.handoff = handoff;
         ctrl.read_protocol_caps(hcc1);
 
-        if !ctrl.wait_until(1000, |c| c.op_read(OP_USBSTS) & USBSTS_CNR == 0) {
+        ctrl.progress_stage("controller reset");
+        let t_reset = rdtsc();
+        if !ctrl.wait_until(500, |c| c.op_read(OP_USBSTS) & USBSTS_CNR == 0) {
             return Err(UsbError::ControllerInit);
         }
         // Halt if running.
         if ctrl.op_read(OP_USBSTS) & USBSTS_HCH == 0 {
             ctrl.op_write(OP_USBCMD, ctrl.op_read(OP_USBCMD) & !USBCMD_RS);
-            if !ctrl.wait_until(1000, |c| c.op_read(OP_USBSTS) & USBSTS_HCH != 0) {
+            if !ctrl.wait_until(500, |c| c.op_read(OP_USBSTS) & USBSTS_HCH != 0) {
                 return Err(UsbError::ControllerInit);
             }
         }
         // Reset.
         ctrl.op_write(OP_USBCMD, USBCMD_HCRST);
-        if !ctrl.wait_until(1000, |c| {
+        if !ctrl.wait_until(500, |c| {
             c.op_read(OP_USBCMD) & USBCMD_HCRST == 0 && c.op_read(OP_USBSTS) & USBSTS_CNR == 0
         }) {
             return Err(UsbError::ControllerInit);
@@ -568,7 +608,7 @@ impl UsbController {
 
         // Run.
         ctrl.op_write(OP_USBCMD, USBCMD_RS);
-        if !ctrl.wait_until(1000, |c| c.op_read(OP_USBSTS) & USBSTS_HCH == 0) {
+        if !ctrl.wait_until(500, |c| c.op_read(OP_USBSTS) & USBSTS_HCH == 0) {
             return Err(UsbError::ControllerInit);
         }
         // Power every root port and let devices attach. After
@@ -577,13 +617,17 @@ impl UsbController {
         // port until PP is set and the attach debounce expires.
         // QEMU ports are always powered, which hid this on the
         // bench: v0.3.2 on a real Dell enumerated nothing.
+        ctrl.init_reset_ms = ms_since(t_reset);
+        ctrl.progress_stage("port power");
+        let t_power = rdtsc();
         ctrl.power_all_ports();
-        delay_ms(200);
+        ctrl.delay_ms(100);
+        ctrl.init_power_ms = ms_since(t_power);
         let _ = pci;
         Ok(ctrl)
     }
 
-    fn legacy_handoff(mmio: &Mmio, hcc1: u32) -> &'static str {
+    fn legacy_handoff(mmio: &Mmio, hcc1: u32, progress: Option<ProgressFn>) -> &'static str {
         let mut xecp = ((hcc1 >> 16) & 0xFFFF) as usize * 4;
         let mut guard = 0;
         while xecp != 0 && guard < 64 {
@@ -597,9 +641,14 @@ impl UsbController {
                 mmio.write32(xecp, cap | (1 << 24));
                 let start = rdtsc();
                 let mut released = true;
+                let mut last_tick = start;
                 while mmio.read32(xecp) & (1 << 16) != 0 {
-                    if rdtsc().wrapping_sub(start) > 6_000_000_000 {
-                        released = false; // ~2 s; proceed anyway
+                    if rdtsc().wrapping_sub(last_tick) > 300_000_000 {
+                        last_tick = rdtsc();
+                        if let Some(f) = progress { f(None); }
+                    }
+                    if rdtsc().wrapping_sub(start) > 750_000_000 {
+                        released = false; // ~250 ms; proceed anyway
                         break;
                     }
                     core::hint::spin_loop();
@@ -673,7 +722,38 @@ impl UsbController {
         self.mmio.write64(self.op_base + offset, value);
     }
 
-    fn wait_until<F: Fn(&Self) -> bool>(&self, timeout_ms: u64, pred: F) -> bool {
+    pub fn set_progress(&mut self, progress: Option<ProgressFn>) {
+        self.progress = progress;
+        self.progress_last = rdtsc();
+    }
+
+    fn progress_stage(&mut self, label: &str) {
+        self.progress_last = rdtsc();
+        if let Some(f) = self.progress { f(Some(label)); }
+    }
+
+    fn progress_tick(&mut self) {
+        if self.progress.is_some()
+            && rdtsc().wrapping_sub(self.progress_last) > 300_000_000
+        {
+            self.progress_last = rdtsc();
+            if let Some(f) = self.progress { f(None); }
+        }
+    }
+
+    /// delay_ms in 10 ms slices so the boot spinner keeps turning
+    /// through fixed settle waits.
+    fn delay_ms(&mut self, ms: u64) {
+        let mut left = ms;
+        while left > 0 {
+            let step = left.min(10);
+            delay_ms(step);
+            left -= step;
+            self.progress_tick();
+        }
+    }
+
+    fn wait_until<F: Fn(&Self) -> bool>(&mut self, timeout_ms: u64, pred: F) -> bool {
         let start = rdtsc();
         let ticks = timeout_ms.saturating_mul(3_000_000);
         loop {
@@ -683,6 +763,7 @@ impl UsbController {
             if rdtsc().wrapping_sub(start) > ticks {
                 return pred(self);
             }
+            self.progress_tick();
             core::hint::spin_loop();
         }
     }
@@ -746,6 +827,7 @@ impl UsbController {
             if rdtsc().wrapping_sub(start) > ticks {
                 return Err(UsbError::Timeout);
             }
+            self.progress_tick();
             core::hint::spin_loop();
         }
     }
@@ -909,7 +991,7 @@ impl UsbController {
     fn command(&mut self, trb: Trb) -> Result<Trb, UsbError> {
         let addr = self.cmd_ring.enqueue(trb);
         self.doorbell(0, 0);
-        let ev = self.wait_event(2000, |e| {
+        let ev = self.wait_event(500, |e| {
             e.trb_type() == TRB_COMMAND_COMPLETION && e.param == addr
         })?;
         if ev.completion_code() != CC_SUCCESS {
@@ -983,6 +1065,16 @@ impl UsbController {
             .collect()
     }
 
+    /// Latest enumeration failure per root port (human lines).
+    pub fn enum_failures(&self) -> Vec<alloc::string::String> {
+        self.enum_failures.iter().map(|(_, m)| m.clone()).collect()
+    }
+
+    fn record_enum_failure(&mut self, port: u8, msg: alloc::string::String) {
+        self.enum_failures.retain(|(p, _)| *p != port);
+        self.enum_failures.push((port, msg));
+    }
+
     pub fn has_keyboard(&self) -> bool {
         self.devices
             .iter()
@@ -1010,12 +1102,15 @@ impl UsbController {
         // Attach debounce (TATTDB is 100 ms) before the first
         // reset, and one full retry: real devices behind PCH
         // ports occasionally miss the first reset after power-up.
-        delay_ms(100);
+        // Ports were already powered + settled by enumerate_all;
+        // a short guard is enough before the first reset. The
+        // retry below keeps the full 100 ms debounce.
+        self.delay_ms(10);
         if let Some(spd) = self.reset_root_port_once(port) {
             return Some(spd);
         }
         if self.portsc(port) & PORTSC_CCS != 0 {
-            delay_ms(100);
+            self.delay_ms(100);
             return self.reset_root_port_once(port);
         }
         None
@@ -1025,7 +1120,7 @@ impl UsbController {
         let mut sc = self.portsc(port);
         if sc & PORTSC_PP == 0 {
             self.write_portsc(port, (sc & PORTSC_PRESERVE_MASK) | PORTSC_PP);
-            delay_ms(100);
+            self.delay_ms(100);
             sc = self.portsc(port);
         }
         if sc & PORTSC_CCS == 0 {
@@ -1042,7 +1137,7 @@ impl UsbController {
         // Wait for reset to finish (PR clears, PED sets). SuperSpeed
         // ports may need a warm reset if the link is in SS.Inactive;
         // try that if the plain reset does not enable the port.
-        let ok = self.wait_until(500, |c| {
+        let ok = self.wait_until(250, |c| {
             let v = c.portsc(port);
             v & PORTSC_PR == 0 && v & PORTSC_PED != 0
         });
@@ -1062,7 +1157,7 @@ impl UsbController {
                 return None;
             }
         }
-        delay_ms(20);
+        self.delay_ms(10); // USB reset recovery (>=10 ms)
         let sc = self.portsc(port);
         self.clear_port_changes(port);
         if sc & PORTSC_CCS == 0 || sc & PORTSC_PED == 0 {
@@ -1096,10 +1191,13 @@ impl UsbController {
         // Power first, then wait for attach: scanning CCS before
         // PP+debounce is how v0.3.2 saw an empty machine.
         if self.power_all_ports() {
-            delay_ms(200);
+            self.delay_ms(100);
         }
-        // Settle: give links up to ~500 ms to report connection.
-        for _ in 0..5 {
+        // Settle: give links up to ~300 ms to report connection,
+        // checking often so a ready stick does not wait a full
+        // 100 ms tick.
+        self.progress_stage("waiting for devices");
+        for _ in 0..60 {
             let any = (1..=self.max_ports).any(|port| {
                 self.portsc(port) & PORTSC_CCS != 0
                     && !self.devices.iter().any(|d| {
@@ -1109,7 +1207,7 @@ impl UsbController {
             if any {
                 break;
             }
-            delay_ms(100);
+            self.delay_ms(5);
         }
         let mut ccs_map: u32 = 0;
         let mut pp_map: u32 = 0;
@@ -1147,45 +1245,79 @@ impl UsbController {
                 port_speed(sc),
                 sc
             ));
-            match self.reset_root_port(port) {
-                Some(spd) => {
-                    let pos = TreePos {
-                        root_port: port,
-                        route_string: 0,
-                        parent_hub_slot: 0,
-                        parent_port: 0,
-                        speed: spd,
-                    };
-                    self.last_stage = "enable-slot";
-                    match self.enumerate_device(pos, 0) {
-                        Ok(info) => {
-                            log.push(alloc::format!(
-                                "USB: port {} {} {:04x}:{:04x} slot {} speed {}",
-                                port,
-                                kind_name(info.kind),
-                                info.vendor_id,
-                                info.product_id,
-                                info.slot_id,
-                                spd
-                            ));
-                            if let Some(diag) = self.keyboard_diag(info.slot_id) {
-                                log.push(diag);
-                            }
-                        }
-                        Err(e) => log.push(alloc::format!(
-                            "USB: port {} enumeration failed at {} ({:?}) PORTSC {:08x}",
-                            port,
-                            self.last_stage,
-                            e,
-                            self.portsc(port)
-                        )),
+            // Retry ladder: slow/flaky sticks (the Dell FAT stick
+            // timed out at device-desc at full speed) often come
+            // up on a fresh port reset with longer recovery.
+            // Each attempt re-resets the port and uses a fresh
+            // slot; later attempts lengthen descriptor timeouts
+            // and SET_ADDRESS recovery (see enum_attempt).
+            let port_t0 = rdtsc();
+            let mut done = false;
+            let mut last_err: Option<(UsbError, &'static str, u8)> = None;
+            for attempt in 0..3u8 {
+                if attempt > 0 {
+                    self.delay_ms(150 * attempt as u64);
+                    if self.portsc(port) & PORTSC_CCS == 0 {
+                        break;
                     }
                 }
-                None => log.push(alloc::format!(
-                    "USB: port {} reset failed PORTSC {:08x}",
-                    port,
-                    self.portsc(port)
-                )),
+                self.enum_attempt = attempt;
+                self.progress_stage(&alloc::format!(
+                    "port {} attempt {}", port, attempt + 1
+                ));
+                let Some(spd) = self.reset_root_port(port) else {
+                    last_err = Some((UsbError::Protocol, "port-reset", 0));
+                    continue;
+                };
+                let pos = TreePos {
+                    root_port: port,
+                    route_string: 0,
+                    parent_hub_slot: 0,
+                    parent_port: 0,
+                    speed: spd,
+                };
+                self.last_stage = "enable-slot";
+                match self.enumerate_device(pos, 0) {
+                    Ok(info) => {
+                        // Baseline for swap detection: clear change
+                        // bits so a later CSC means a real swap.
+                        self.clear_port_changes(port);
+                        self.enum_failures.retain(|(p, _)| *p != port);
+                        log.push(alloc::format!(
+                            "USB: port {} {} {:04x}:{:04x} slot {} speed {}{} ({} ms)",
+                            port,
+                            kind_name(info.kind),
+                            info.vendor_id,
+                            info.product_id,
+                            info.slot_id,
+                            spd,
+                            if attempt > 0 { " (after retry)" } else { "" },
+                            ms_since(port_t0)
+                        ));
+                        if let Some(diag) = self.keyboard_diag(info.slot_id) {
+                            log.push(diag);
+                        }
+                        done = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some((e, self.last_stage, spd));
+                        if e == UsbError::OutOfMemory {
+                            break;
+                        }
+                    }
+                }
+            }
+            self.enum_attempt = 0;
+            if !done {
+                if let Some((e, stage, spd)) = last_err {
+                    let msg = alloc::format!(
+                        "USB: port {} enumeration failed at {} ({:?}) speed {} after retries PORTSC {:08x} ({} ms)",
+                        port, stage, e, spd, self.portsc(port), ms_since(port_t0)
+                    );
+                    self.record_enum_failure(port, msg.clone());
+                    log.push(msg);
+                }
             }
         }
         log
@@ -1200,9 +1332,17 @@ impl UsbController {
         // Mark root devices whose port lost connection as gone.
         let mut gone_slots = Vec::new();
         for dev in self.devices.iter() {
+            // Gone if disconnected, or (storage only) the connect
+            // status changed: a stick swapped in the same port
+            // between rescans still shows CCS=1, and enumerating
+            // the new stick must not be skipped as "already there".
+            let sc = self.portsc(dev.info.root_port);
             if !dev.gone
                 && dev.route_string == 0
-                && self.portsc(dev.info.root_port) & PORTSC_CCS == 0
+                && (sc & PORTSC_CCS == 0
+                    || (dev.info.kind == UsbDeviceKind::Storage
+                        && sc & (1 << 17) != 0
+                        && sc & PORTSC_CCS != 0))
             {
                 gone_slots.push(dev.info.slot_id);
             }
@@ -1356,6 +1496,7 @@ impl UsbController {
         // Address Device with BSR=1 (no SET_ADDRESS yet), read the
         // first 8 descriptor bytes to learn bMaxPacketSize0.
         self.last_stage = "address-bsr";
+            self.progress_stage("address-bsr");
         let mut addr_trb = crate::usb_pure::command_trb(input_phys, TRB_ADDRESS_DEVICE, slot_id);
         addr_trb.control |= 1 << 9; // BSR
         self.command(addr_trb)?;
@@ -1404,7 +1545,8 @@ impl UsbController {
         let outcome = (|| -> Result<UsbDeviceInfo, UsbError> {
             let mut buf = [0u8; 256];
             self.last_stage = "desc8";
-            let n = self.control_in(
+            self.progress_stage("desc8");
+            let n = self.descriptor_in(
                 slot_id,
                 setup_packet(0x80, 6, 0x0100, 0, 8),
                 &mut buf[..8],
@@ -1414,8 +1556,13 @@ impl UsbController {
             }
             let mps0 = if pos.speed >= speed::SUPER {
                 512u16
-            } else {
+            } else if matches!(buf[7], 8 | 16 | 32 | 64) {
                 buf[7] as u16
+            } else {
+                // Implausible bMaxPacketSize0: keep the safe
+                // initial value rather than programming garbage
+                // into the EP0 context.
+                initial_mps
             };
             if mps0 != initial_mps && mps0 != 0 {
                 // Evaluate Context: update EP0 max packet size.
@@ -1434,26 +1581,39 @@ impl UsbController {
             }
 
             self.last_stage = "address";
+            self.progress_stage("address");
             // Now really address the device (BSR=0).
             self.command(crate::usb_pure::command_trb(
                 input_phys,
                 TRB_ADDRESS_DEVICE,
                 slot_id,
             ))?;
-            delay_ms(10);
+            // SET_ADDRESS recovery: spec says 2 ms, slow full-
+            // speed sticks want more; later attempts wait longer.
+            self.delay_ms(match (pos.speed, self.enum_attempt) {
+                (_, 0) if pos.speed == speed::HIGH || pos.speed >= speed::SUPER => 2,
+                (_, 0) => 20,
+                (_, 1) => 150,
+                _ => 300,
+            });
 
             self.last_stage = "device-desc";
-            // Full device descriptor.
-            let n = self.control_in(
+            self.progress_stage("device-desc");
+            // Full device descriptor. Retry attempts ask for 64
+            // bytes: some firmware mishandles an exact-18 request
+            // right after addressing.
+            let want: u16 = if self.enum_attempt == 0 { 18 } else { 64 };
+            let n = self.descriptor_in(
                 slot_id,
-                setup_packet(0x80, 6, 0x0100, 0, 18),
-                &mut buf[..18],
+                setup_packet(0x80, 6, 0x0100, 0, want),
+                &mut buf[..want as usize],
             )?;
             let dev_desc = parse_device_descriptor(&buf[..n]).ok_or(UsbError::Protocol)?;
 
             self.last_stage = "config-desc";
+            self.progress_stage("config-desc");
             // Configuration descriptor (header, then whole thing).
-            let n = self.control_in(
+            let n = self.descriptor_in(
                 slot_id,
                 setup_packet(0x80, 6, 0x0200, 0, 9),
                 &mut buf[..9],
@@ -1464,7 +1624,7 @@ impl UsbController {
             let total = u16::from_le_bytes([buf[2], buf[3]]) as usize;
             let total = total.min(SCRATCH_SIZE);
             let mut cfg_buf = alloc::vec![0u8; total];
-            let n = self.control_in(
+            let n = self.descriptor_in(
                 slot_id,
                 setup_packet(0x80, 6, 0x0200, 0, total as u16),
                 &mut cfg_buf,
@@ -1493,6 +1653,7 @@ impl UsbController {
             }
 
             self.last_stage = "configure-endpoints";
+            self.progress_stage("configure-endpoints");
             // Configure endpoints for the chosen interface.
             if let Some(iface) = iface {
                 self.configure_endpoints(slot_id, &pos, kind, hub_ports, Some(iface))?;
@@ -1503,13 +1664,14 @@ impl UsbController {
             }
 
             self.last_stage = "set-configuration";
+            self.progress_stage("set-configuration");
             // SET_CONFIGURATION.
             self.control_out(
                 slot_id,
                 setup_packet(0x00, 9, config.config_value as u16, 0, 0),
                 &[],
             )?;
-            delay_ms(10);
+            self.delay_ms(10);
 
             if kind == UsbDeviceKind::Keyboard {
                 if let Some(iface) = iface {
@@ -1567,7 +1729,7 @@ impl UsbController {
                         &[],
                     );
                 }
-                delay_ms(100);
+                self.delay_ms(100);
                 for p in 1..=hub_ports {
                     if let Ok(status) = self.hub_port_status(slot_id, p) {
                         if status & 0x0001 == 0 {
@@ -1750,7 +1912,7 @@ impl UsbController {
                         setup_packet(0x23, 1, 16, port as u16, 0),
                         &[],
                     );
-                    delay_ms(20);
+                    self.delay_ms(20);
                     // Speed bits 9-10: 0=FS 1=LS 2=HS 3=SS.
                     return Some(match (port_status >> 9) & 0x3 {
                         0 => speed::FULL,
@@ -1766,7 +1928,7 @@ impl UsbController {
             if rdtsc().wrapping_sub(start) > 500 * 3_000_000 {
                 return None;
             }
-            delay_ms(5);
+            self.delay_ms(5);
         }
     }
 
@@ -1779,6 +1941,16 @@ impl UsbController {
         slot_id: u8,
         setup: [u8; 8],
         data: Option<(&mut [u8], bool)>, // (buffer, data_in)
+    ) -> Result<usize, UsbError> {
+        self.control_transfer_timeout(slot_id, setup, data, 1000)
+    }
+
+    fn control_transfer_timeout(
+        &mut self,
+        slot_id: u8,
+        setup: [u8; 8],
+        data: Option<(&mut [u8], bool)>,
+        timeout_ms: u64,
     ) -> Result<usize, UsbError> {
         let (data_len, data_in) = match &data {
             Some((buf, dir)) => (buf.len(), *dir),
@@ -1817,7 +1989,7 @@ impl UsbController {
             .ep0_ring
             .enqueue(crate::usb_pure::status_trb(data_in && data_len > 0, true));
         self.doorbell(slot_id, 1);
-        let ev = self.wait_event(2000, |e| {
+        let ev = self.wait_event(timeout_ms, |e| {
             e.trb_type() == TRB_TRANSFER_EVENT
                 && e.slot_id() == slot_id
                 && e.endpoint_id() == 1
@@ -1878,6 +2050,28 @@ impl UsbController {
         buf: &mut [u8],
     ) -> Result<usize, UsbError> {
         self.control_transfer(slot_id, setup, Some((buf, true)))
+    }
+
+    /// Descriptor read with recovery: slow sticks can NAK/time
+    /// out the first GET_DESCRIPTOR after SET_ADDRESS. On
+    /// timeout, reset EP0 (skipping the pending TRBs), wait,
+    /// and retry once with a longer timeout.
+    fn descriptor_in(
+        &mut self,
+        slot_id: u8,
+        setup: [u8; 8],
+        buf: &mut [u8],
+    ) -> Result<usize, UsbError> {
+        let first_timeout = if self.enum_attempt == 0 { 500 } else { 2000 };
+        match self.control_transfer_timeout(slot_id, setup, Some((buf, true)), first_timeout) {
+            Ok(n) => Ok(n),
+            Err(UsbError::Timeout) => {
+                self.reset_endpoint(slot_id, 1);
+                self.delay_ms(100);
+                self.control_transfer_timeout(slot_id, setup, Some((buf, true)), 3000)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn control_out(
@@ -2037,6 +2231,7 @@ impl UsbController {
             .collect();
         let mut out = Vec::new();
         for slot in slots {
+            self.progress_stage(&alloc::format!("storage slot {}", slot));
             let max_lun = self.get_max_lun(slot).unwrap_or(0);
             for lun in 0..=max_lun.min(15) {
                 if let Ok(dev) = self.probe_lun(slot, lun) {
@@ -2080,7 +2275,7 @@ impl UsbController {
                 Ok(_) => break,
                 Err(_) => {
                     let _ = self.request_sense(slot_id, lun);
-                    delay_ms(100);
+                    self.delay_ms(50);
                 }
             }
         }

@@ -199,6 +199,12 @@ pub struct Controllers {
 pub fn scan_controllers() -> Controllers {
     let mut found = Controllers::default();
     for bus in 0..=255u16 {
+        // Most machines expose all three on bus 0; do not spend
+        // thousands of absent-device config reads proving the
+        // other 255 buses are empty once everything is found.
+        if found.xhci.is_some() && found.ahci.is_some() && found.nvme.is_some() {
+            break;
+        }
         for device in 0..32u8 {
             let addr0 = PciAddress {
                 bus: bus as u8,

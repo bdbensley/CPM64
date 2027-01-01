@@ -1,8 +1,30 @@
 # CPM64 — a native 64-bit CP/M in Rust
 
+![CPM64 logo](assets/cpm64-logo.png)
+
 By Brett Bensley and Mark Bensley.
 
-Version **0.4.3**. New in this release: **elegant shutdown** —
+Version **0.5.0**. New in this release: **BASIC** — a BASIC-E
+style language so people can write programs for CPM64: an
+interpreter to develop and test in (numbered lines, LIST, RUN,
+LOAD, SAVE, EDIT), and a compiler (`COMPILE`) that writes a
+standalone native CPM64 program (BASICRT runtime stub plus
+bytecode) runnable from `A>` with no BASIC present. Classic
+BASIC-E source loads and runs with as little editing as possible
+(DEF FN, FILE sequential/random-access records, READ #/PRINT #
+with record numbers, IF END, ON GOTO/GOSUB, TAB/POS/FRE,
+COSH/SINH/TAN, dotted identifiers, backslash continuation), plus
+WHILE/WEND, OPEN/CLOSE/INPUT #/EOF, COLOR/FONT/CLS, and
+`BDOS(fn, arg)` to reach the OS. **No PEEK
+and no POKE**, by design. BASIC credits Gordon Eubanks, original
+author of BASIC-E (see [BASIC](#basic)); the CPM64 implementation
+is by Brett Bensley and Mark Bensley. Also new: **IMPORT/EXPORT**
+— copy files between CPM64 and a FAT12/16/32 USB stick formatted
+by Linux, Windows, or a Mac (MBR/GPT, long filenames mapped to
+8.3, wildcards; exFAT refused with a friendly message), over new
+BDOS extension 103, which never offers the system/boot volume
+or any mounted CP/M filesystem. Awaiting Brett's Dell test.
+Version 0.4.3: **elegant shutdown** —
 `BYE` or `SHUTDOWN` syncs every drive (AHCI/NVMe flush, USB
 SYNCHRONIZE CACHE), prints "safe to power off", and attempts
 ACPI S5 power-off on real hardware (RSDP/FADT/DSDT `\_S5`
@@ -90,7 +112,7 @@ ever point `INSTALL` at a disk you are willing to erase.
 
 A bootable x86-64 operating system that **is** CP/M, rewritten for
 64-bit. No emulation: the CCP (command processor), BDOS (file and
-console API, CP/M 2.2 functions 0–37 plus CPM64 extensions 100–102) and BIOS (hardware drivers) are
+console API, CP/M 2.2 functions 0–37 plus CPM64 extensions 100–103) and BIOS (hardware drivers) are
 all native Rust running on the bare metal. Programs are native 64-bit
 flat binaries that call the BDOS the CP/M way.
 
@@ -129,11 +151,14 @@ flat binaries that call the BDOS the CP/M way.
 | `crates/kernel` | The bootable kernel (`no_std`, `no_main`, `x86_64-unknown-none`). Entry via the `bootloader` crate, panic handler, frame allocator + heap, dual console, USB + internal-storage initialisation (xHCI/AHCI/NVMe MMIO mapping + DMA pools, one PCI scan), drive-table population (ATA + AHCI/NVMe + USB probing, RAM-disk fallbacks), the in-OS installer (`INSTALL`), global BDOS, BDOS entry, program loader and context switch, CCP loop. |
 | `crates/cpmfs` | CP/M filesystem (`no_std` + `alloc`, host-testable). `Disk` trait, `RamDisk`, `CpmFs` (format/mount/list/create/read/write/delete/rename), 32-byte directory entries, extents, 128-byte records. |
 | `crates/bios` | Hardware drivers (`no_std` + `alloc`). Serial COM1 (`uart_16550`), framebuffer text console (`font8x8`, host-testable `TextGrid`), PS/2 keyboard (set-1 scancodes, shift/caps), ATA PIO LBA28 disk, USB (PCI discovery, xHCI host controller polling with root-hub + external-hub enumeration, HID boot keyboard, bulk-only mass storage), AHCI SATA (polling, DMA EXT LBA48), and NVMe (polling, admin + one I/O queue pair). The pure protocol logic (`usb_pure`, `storage_pure`: descriptors, HID reports, BOT/SCSI packets, TRBs, AHCI/NVMe command structures, GPT parse/build) is host-tested. |
-| `crates/bdos` | CP/M 2.2 BDOS functions 0–37 plus CPM64 extensions 100 (memory), 101 (drive info), 102 (console colours) (`no_std` + `alloc`, host-testable). FCB handling, console I/O, file open/close/search/read/write/make/delete/rename, random access, DMA, user number, and a 26-entry drive table (A:-Z:) with login/read-only vectors and reset-drive semantics. Works on any `Disk` via the `cpmfs` trait. |
+| `crates/bdos` | CP/M 2.2 BDOS functions 0–37 plus CPM64 extensions 100 (memory), 101 (drive info), 102 (console colours), 103 (raw removable sectors) (`no_std` + `alloc`, host-testable). FCB handling, console I/O, file open/close/search/read/write/make/delete/rename, random access, DMA, user number, and a 26-entry drive table (A:-Z:) with login/read-only vectors and reset-drive semantics. Works on any `Disk` via the `cpmfs` trait. |
 | `crates/ccp` | Console Command Processor (`no_std` + `alloc`, host-testable). Prompt `A>`, built-ins DIR/ERA/REN/TYPE/SAVE/USER/DRIVES/FORMAT/USB/INSTALL, validated drive switching (`B:`), drive-prefixed file arguments, BYE, and program running. Generic over a `System` trait the kernel implements on top of the BDOS. |
-| `crates/cpm64-sys` | User library for native programs (`no_std` + bump-allocator heap). `_start` (captures RBX), `bdos()` wrapper, `args()` command tail, console/FCB/search/rename/size/user wrappers, whole-file + streaming read/write, drive-info (101) and console-colour/font (102) wrappers, banner helper, `exit`. |
+| `crates/cpm64-sys` | User library for native programs (`no_std` + bump-allocator heap). `_start` (captures RBX), `bdos()` wrapper, `args()` command tail, console/FCB/search/rename/size/user wrappers, whole-file + streaming read/write, drive-info (101), console-colour/font (102) and raw-device (103) wrappers, banner helper, `exit`. |
 | `crates/cpm64-util` | Pure, host-testable helpers shared by transients and kernel: filespec/PIP/DEVICE/ED parsers, colour palette, `DEVICE.CFG` format/parse/rewrite, ED line buffer, DUMP formatting. |
 | `crates/pip` `stat` `dump` `ed` `device` | Transient commands, seeded on the disk as PIP/STAT/DUMP/ED/DEVICE. |
+| `crates/xfer` | IMPORT/EXPORT transients (FAT USB stick transfer), seeded as IMPORT and EXPORT; FAT12/16/32 logic lives in `cpm64-util::fat`, host-tested on generated images. |
+| `crates/cpm64-basic` | BASIC-E style language core (`no_std` + alloc, host-testable): lexer/parser, bytecode compiler and VM shared by interpreter and compiled programs. No PEEK/POKE; `BDOS(fn, arg)` reaches the OS. |
+| `crates/basic` `basicrt` | `BASIC` interpreter/compiler transient and `BASICRT` runtime stub seeded for compiled programs. |
 | `crates/hello` | Demo native program. Prints `Hello from native CP/M!` via BDOS function 9 and exits via function 0. Built as a flat binary. |
 | `crates/meminfo` | Demo native program. Calls BDOS function 100 via `cpm64-sys` and prints the memory information. Built as a flat binary, seeded on the disk as `MEMINFO`. |
 | `crates/runner` | Host tool. Builds the UEFI disk image from the kernel (bootloader crate) and launches QEMU. |
@@ -143,7 +168,9 @@ flat binaries that call the BDOS the CP/M way.
 ## Transient commands
 
 Seeded on the disk; every one prints the Gary Kildall tribute and
-authorship in its banner/help (`HELP` or `?` as the argument).
+authorship in its banner/help (`HELP` or `?` as the argument) —
+except BASIC, which credits Gordon Eubanks, original author of
+BASIC-E (see [BASIC](#basic)).
 
 | Command | What it does | Examples |
 |---|---|---|
@@ -151,12 +178,120 @@ authorship in its banner/help (`HELP` or `?` as the argument).
 | `STAT` | Drive free/used space and file sizes (BDOS 101). | `STAT` · `STAT B:` · `STAT *.TXT` |
 | `DUMP` | Hex dump a file. | `DUMP HELLO.TXT` |
 | `ED` | Classic line editor, for fun and history. Create/edit text on-machine; keeps a `.BAK`. Commands: `#T` type all, `nT`, `nL`/`-nL` move, bare number go to line, `I` insert (^Z line ends), `nK` kill, `Ftext` find, `S/old/new/` substitute, `E` save+exit, `Q` quit, `H` help. | `ED NOTES.TXT` |
+| `BASIC` | BASIC-E style interpreter and compiler (below). | `BASIC` · `BASIC HELLO.BAS` · `BASIC COMPILE HELLO.BAS` |
+| `IMPORT` | Copy files from a FAT12/16/32 USB stick (Linux/Windows/Mac) to CPM64. Bare IMPORT lists the stick; long names map to 8.3 (`HELLO WORLD.BAS` -> `HELLOW~1.BAS`); device confirmed before copying (`/Y` skips). | `IMPORT` · `IMPORT *.BAS` · `IMPORT "long name.bas" NEW.BAS` · `IMPORT DIR1/*.TXT B:` |
+| `EXPORT` | Copy CPM64 files to the stick's root folder, replacing same-named files after confirmation. Text files stop at ^Z. | `EXPORT` · `EXPORT DEMO.BAS` · `EXPORT *.BAS` · `EXPORT B:NOTES.TXT` |
 | `DEVICE` | Show/set devices (the CP/M 3 name — no MS-DOS nod). Lists console/keyboard/LST/CON/NUL and drives; sets console colours from a named palette, font size (scale 1-4), and cursor style (BLOCK/UNDERLINE/OFF), persisted. | `DEVICE` · `DEVICE CONSOLE COLOR=GREEN ON BLACK` · `DEVICE CONSOLE FONT=2` (1-4; LARGE/NORMAL aliases) · `DEVICE CONSOLE CURSOR=UNDERLINE` · `DEVICE CONSOLE RESET` |
+
+IMPORT/EXPORT details: the stick may be MBR- or GPT-partitioned
+or a bare FAT volume; FAT12/16/32 with long filenames and
+subdirectories (read side) are supported, writes go to the root
+folder with 8.3 names. exFAT sticks are recognised and refused
+with a message saying to reformat as FAT32. The stick is reached
+through BDOS function 103, whose candidate list is USB storage
+only and excludes actual CP/M filesystems (valid superblock, or
+the install layout) by construction (kernel-side), so
+IMPORT/EXPORT can never write the CPM64 system disk. A FAT stick
+assigned a candidate drive letter (e.g. C:, "no CP/M filesystem")
+is still offered and read as FAT. Every IMPORT/EXPORT rescans
+USB (enumeration retries slow sticks), so plugged-in or swapped
+sticks are found; `IMPORT /DIAG` shows enumeration failures,
+which devices are offered/excluded and why, and the partition/
+BPB details.
 
 Colours: BLACK BLUE GREEN CYAN RED MAGENTA BROWN WHITE GRAY
 BRIGHTBLUE BRIGHTGREEN BRIGHTCYAN BRIGHTRED BRIGHTMAGENTA YELLOW
 BRIGHTWHITE AMBER PHOSPHOR. A colour change recolours the whole
 screen at once and clears with the new background.
+
+## BASIC
+
+In the tradition of BASIC-E by **Gordon Eubanks, its original
+author**. The CPM64 implementation is by Brett Bensley and Mark
+Bensley; independent work, not affiliated with or endorsed by
+Gordon Eubanks.
+
+Develop and test in the interpreter, then compile:
+
+```
+A>BASIC
+10 PRINT "HELLO"
+20 FOR I=1 TO 5: PRINT I*I;: NEXT I
+30 PRINT " DONE"
+RUN
+SAVE HELLO
+COMPILE
+SYSTEM
+A>HELLO
+```
+
+`BASIC file.BAS` loads and runs a program; `BASIC COMPILE
+file.BAS [out.BIN]` compiles from the command line. Bare
+`COMPILE` in the interpreter prompts `Output file [NAME.BIN]:`
+(Enter takes the default) and shows a `- \ | /` spinner while
+writing; Ctrl-C cancels and removes the partial file. LIST
+shows lines in number order; the stored source order (and
+fall-through) is preserved. COMPILE
+writes the BASICRT runtime stub padded to 192 KiB with the
+program's bytecode appended — a standalone native CPM64 program
+that runs from `A>` with no BASIC present. Interpreter and
+compiled program execute the same bytecode on the same VM, so
+what you test is what you ship. `HELLO.BAS` and `DEMO.BAS` are
+seeded on the disk.
+
+Language: classic BASIC-E first, so old `.BAS` source text runs
+as written. PRINT (with `;` and `,` separators, 14-column comma
+zones, `TAB(n)`/`POS`), INPUT with prompt (one line, fields
+separated by commas or blanks, re-entered if the count is
+wrong), LET (optional), IF/THEN/ELSE (THEN line-number is a
+GOTO), FOR/NEXT/STEP (TO and STEP re-evaluated at NEXT, STEP 0
+loops until exited), ON expr GOTO/GOSUB line lists, GOTO/GO TO,
+GOSUB/GO SUB, RETURN, DEF FN user functions (`DEF FNA(X,Y)=...`,
+string functions too), DIM arrays (`DIM A(10)` is 0..10,
+multi-dimension, several arrays per DIM), DATA/READ/RESTORE
+(unquoted DATA strings allowed), REM/REMARK, STOP, END (ends the
+source program). Identifiers may be long and dotted
+(`PAY.RECORD.FILE.NUMBER.76`); line numbers are labels and need
+not ascend; a backslash at end of line continues a statement; a
+leading `$` compiler-option line is accepted and ignored.
+Numbers are floating point; `$` variables hold strings, `%`
+variables integers. Operators `+ - * / MOD ^ **` (power),
+`= <> < > <= >=` and word forms `EQ NE LT LE GT GE`,
+`NOT AND OR XOR` bitwise with -1 for true; `+` joins strings.
+Functions: ABS INT SGN SQR SIN COS TAN ATN EXP LOG COSH SINH
+RND LEN VAL STR$ CHR$ (modulo 128) ASC LEFT$ RIGHT$ MID$ FRE POS
+TAB, plus INSTR UPPER$ LOWER$ EOF. File I/O, classic form:
+`FILE name$` opens sequentially (first file is #1, up to six
+open), `FILE name$(reclen)` opens blocked records for random
+access; `PRINT #n; list`, `READ #n; vars`, and the random forms
+`PRINT #n, record; list` / `READ #n, record; vars`;
+`IF END #n THEN line` traps end of file; `CLOSE n[, n]`. Fields
+in files are comma/blank delimited, strings may be quoted,
+blocked records are blank-padded to their length. The CPM64
+forms `OPEN "F.TXT" FOR INPUT|OUTPUT|APPEND AS #1`,
+`PRINT #1; ...`, `INPUT #1, A$`, `CLOSE #1`, `EOF(1)` work
+alongside, as do the CBASIC-style spellings old programs use:
+`FILE "TEST.DAT"(1)`, `CREATE "TEST.DAT" AS 1` (create/truncate),
+`OPEN "TEST.DAT" AS 1` (existing file, read/write),
+`INPUT #1; LINE$; NUM` (comma-separated fields; one variable
+reads a whole line), `DELETE 1` / `DELETE "TEST.DAT"`, and bare
+`CLOSE` for all channels. Console: `COLOR "GREEN","BLACK"` (DEVICE palette
+names), `FONT 1` to `FONT 4`, `CLS`. Errors are friendly and
+name the line.
+
+**No PEEK, no POKE** — deliberately dropped. 8080 port access
+(`INP`/`OUT`) is likewise not part of CPM64 BASIC; those parse,
+then explain themselves if executed. Programs reach the
+operating system through `BDOS(fn, arg)`, which returns the A
+register (HL for functions 12/24/29), e.g. `PRINT BDOS(12,0)`.
+
+Honest limits: no graphics beyond COLOR/FONT/CLS, file channels
+buffer whole files in memory, direct-mode variables do not
+persist between lines, compiled programs need BASICRT on the
+disk at compile time (not at run time), array size caps at
+65536 elements, and numbers carry f64 precision rather than the
+original seven digits (old programs print the same, occasionally
+with more digits).
 
 ### DEVICE.CFG
 
@@ -198,11 +333,11 @@ CONSOLE.CURSOR=BLOCK
 Documented in `crates/cpmfs/src/lib.rs`; summary:
 
 * 512-byte sectors, 128-byte records, 2048-byte blocks, 8 MiB disk (16384 sectors).
-* Sector 0: superblock, magic `CPM64FS\0` (total sectors 16384, block size 2048, 64 directory entries, data starts at sector 5).
-* Sectors 1–4: directory, 64 entries × 32 bytes (classic CP/M layout: user, 8-char name, 3-char ext, extent, record count, 8 × 2-byte block numbers).
-* Block N lives at sector 5 + N·4. Extent = 8 blocks = 16 KiB = 128 records.
+* Sector 0: superblock, magic `CPM64FS\0` (total sectors 16384, block size 2048, directory entries and data-start sector — geometry is read from the superblock at mount).
+* Directory from sector 1: 256 entries × 32 bytes on disks formatted since v0.5.0 (classic CP/M layout: user, 8-char name, 3-char ext, extent, record count, 8 × 2-byte block numbers). Disks formatted earlier with 64 entries still mount — mount honours the superblock geometry.
+* Block N lives at sector (data start) + N·4: data start 17 on new disks, 5 on 64-entry disks. Extent = 8 blocks = 16 KiB = 128 records.
 * `file_size` is record-rounded (total records × 128); reads past the written bytes in the last record return zeros.
-* Deviation: the superblock stores `total_blocks = 4095`, but only blocks 1–4093 are usable — block 0 is the "unused" sentinel in directory entries, and block 4094 would need sector 16384, past the end of the disk. `free_blocks()` on a fresh disk reports 4093.
+* Deviation: the superblock stores `total_blocks = 4095`, but only blocks fully inside the disk are usable (1–4090 new format, 1–4093 old) — block 0 is the "unused" sentinel in directory entries.
 
 ## Build
 
@@ -647,7 +782,7 @@ so programs can ask instead of assuming any of this. In Rust, `cpm64_sys::get_me
 call and returns a typed `MemoryInfo`. Type `MEMINFO` at the
 prompt to see it on your machine.
 
-### BDOS functions 101/102: drive info, console colours (CPM64 extensions)
+### BDOS functions 101/102/103: drive info, console colours, raw removable sectors (CPM64 extensions)
 
 Same versioned parameter-block handshake as function 100
 (capacity in the first `u32`; A=0/HL=version on success,
@@ -666,6 +801,15 @@ A=0xFF/HL=required size on a too-small buffer).
   `cpm64_sys::get/set/reset_console_colors()`, `clear_screen()`,
   `get/set_font_scale()`.
   DEVICE is built on it.
+* **103 raw removable-device sectors** (128-byte block): op at
+  offset 8 (0=list, 1=read, 2=write, 3=flush), index/device_id/
+  sector count/LBA/buffer address in, capacity/flags/label out
+  on list. Only USB storage that is not a mounted CP/M volume is
+  ever offered (system/boot disk excluded kernel-side, internal
+  disks never offered); buffers must lie in the program region
+  or stack; at most 128 sectors per call.
+  `cpm64_sys::raw_device_list/read/write/flush()`.
+  IMPORT/EXPORT are built on it.
 
 ## Boot path
 
